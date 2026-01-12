@@ -494,35 +494,44 @@ function SymbolChartPanelInner({ symbol }: SymbolChartPanelProps) {
 
     const tzOffset = getTimezoneOffsetSeconds();
 
-    // K 线数据 - 偏移到本地时区
-    const candleData = klines.map((k) => ({
-      time: k.time + tzOffset,
-      open: k.open,
-      high: k.high,
-      low: k.low,
-      close: k.close,
-    }));
+    // K 线数据 - 偏移到本地时区，按时间排序并去重
+    const candleData = klines
+      .map((k) => ({
+        time: k.time + tzOffset,
+        open: k.open,
+        high: k.high,
+        low: k.low,
+        close: k.close,
+      }))
+      .sort((a, b) => (a.time as number) - (b.time as number))
+      .filter((item, index, arr) => index === 0 || item.time !== arr[index - 1].time);
     // @ts-expect-error lightweight-charts type issue
     klineSeriesRef.current.setData(candleData);
     
-    // 成交量数据
+    // 成交量数据 - 排序并去重
     if (volumeSeriesRef.current) {
-      const volumeData = klines.map((k) => ({
-        time: k.time + tzOffset,
-        value: k.volume,
-        color: k.close >= k.open ? 'rgba(34, 197, 94, 0.5)' : 'rgba(239, 68, 68, 0.5)',
-      }));
+      const volumeData = klines
+        .map((k) => ({
+          time: k.time + tzOffset,
+          value: k.volume,
+          color: k.close >= k.open ? 'rgba(34, 197, 94, 0.5)' : 'rgba(239, 68, 68, 0.5)',
+        }))
+        .sort((a, b) => (a.time as number) - (b.time as number))
+        .filter((item, index, arr) => index === 0 || item.time !== arr[index - 1].time);
       // @ts-expect-error lightweight-charts type issue
       volumeSeriesRef.current.setData(volumeData);
     }
     
-    // CVD 数据
+    // CVD 数据 - 排序并去重
     if (cvd.length > 0) {
-      const cvdData = cvd.map((c) => ({
-        time: c.time + tzOffset,
-        value: c.value,
-        color: c.value >= 0 ? '#22C55E' : '#EF4444',
-      }));
+      const cvdData = cvd
+        .map((c) => ({
+          time: c.time + tzOffset,
+          value: c.value,
+          color: c.value >= 0 ? '#22C55E' : '#EF4444',
+        }))
+        .sort((a, b) => (a.time as number) - (b.time as number))
+        .filter((item, index, arr) => index === 0 || item.time !== arr[index - 1].time);
       // @ts-expect-error lightweight-charts type issue
       cvdSeriesRef.current.setData(cvdData);
     }
