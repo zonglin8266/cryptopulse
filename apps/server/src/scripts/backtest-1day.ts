@@ -5,7 +5,10 @@
 
 import ccxt from 'ccxt';
 import { RSI, BollingerBands, EMA, ATR } from 'technicalindicators';
-import { BTC_FACTOR_STRATEGIES, type BtcFactorStrategy } from '../config/btc-strategies.js';
+import { BTC_ELITE_STRATEGIES, type BtcStrategyConfig as BtcFactorStrategy } from '../config/btc-strategies.js';
+
+// 别名兼容
+const BTC_FACTOR_STRATEGIES = BTC_ELITE_STRATEGIES;
 import { ETH_ELITE_STRATEGIES, type EthStrategyConfig } from '../config/eth-strategies.js';
 
 // 配置
