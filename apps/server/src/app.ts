@@ -579,6 +579,7 @@ export async function createApp() {
 
   // 获取历史数据 API (支持 timeframe 参数和 endTime 懒加载)
   fastify.get('/api/history', async (request) => {
+    const t0 = Date.now();
     const { symbol, timeframe, limit, endTime } = request.query as {
       symbol?: string;
       timeframe?: string;
@@ -590,11 +591,13 @@ export async function createApp() {
     const targetTimeframe = (timeframe || '5m') as Timeframe;
     const targetLimit = parseInt(limit || '500');
 
+    const t1 = Date.now();
     const ms = getMarketService(targetSymbol);
     
     let klines: Candle[];
     let cvd: CVDBar[];
     
+    const t2 = Date.now();
     if (endTime) {
       // 懒加载模式: 获取 endTime 之前的数据 (使用二分查找优化)
       const endTimeNum = parseInt(endTime);
@@ -606,12 +609,16 @@ export async function createApp() {
       cvd = ms.getLastNCVD(targetTimeframe, targetLimit);
     }
 
+    const t3 = Date.now();
     // 只在小数据量请求时计算指标 (避免大数据量的性能问题)
     let indicators: { rsi: number[]; bollinger: any[] } = { rsi: [], bollinger: [] };
     if (targetLimit <= 200 && klines.length > 0) {
       const closes = klines.map(k => k.close);
       indicators = IndicatorService.getLastNIndicators(closes, targetLimit);
     }
+
+    const t4 = Date.now();
+    log.info(`[PERF] /api/history ${targetSymbol}/${targetTimeframe} limit=${targetLimit} | parse=${t1-t0}ms getMS=${t2-t1}ms getData=${t3-t2}ms indicator=${t4-t3}ms total=${t4-t0}ms`);
 
     return {
       symbol: targetSymbol,
