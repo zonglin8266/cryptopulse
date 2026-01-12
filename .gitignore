@@ -1,0 +1,53 @@
+# Dependencies
+node_modules
+.pnp
+.pnp.js
+
+# Build outputs
+dist
+.next
+out
+build
+
+# Turbo
+.turbo
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.idea
+.vscode
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Testing
+coverage
+
+# Misc
+*.tsbuildinfo
+
+# Deployment
+nginx/ssl/*.pem
+nginx/logs/*.log
+
+# Data files (大文件不提交)
+*.json
+!package.json
+!package-lock.json
+!tsconfig.json
+!turbo.json
+!next.config.json
+
+# LanceDB data
+apps/server/data/*.lance

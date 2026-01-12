@@ -1,0 +1,64 @@
+# ============================================
+# CryptoPulse Web - 生产环境 Dockerfile
+# ============================================
+
+# Stage 1: 安装依赖
+FROM node:20-alpine AS deps
+
+WORKDIR /app
+
+# 复制 package 文件
+COPY package.json package-lock.json* ./
+
+# 安装依赖
+RUN npm ci
+
+# Stage 2: 构建
+FROM node:20-alpine AS builder
+
+WORKDIR /app
+
+# 复制依赖
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+
+# 设置构建时环境变量 (会被 CI/CD 传入的变量覆盖)
+ARG NEXT_PUBLIC_WS_URL
+ARG NEXT_PUBLIC_API_URL
+
+ENV NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL}
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+
+# 构建 Next.js 应用
+RUN npm run build
+
+# Stage 3: 生产运行
+FROM node:20-alpine AS runner
+
+WORKDIR /app
+
+# 设置生产环境
+ENV NODE_ENV=production
+
+# 创建非 root 用户
+RUN addgroup --system --gid 1001 nodejs
+RUN adduser --system --uid 1001 nextjs
+
+# 复制必要文件
+COPY --from=builder /app/public ./public
+COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+
+USER nextjs
+
+# 暴露端口
+EXPOSE 3006
+
+ENV PORT=3006
+ENV HOSTNAME="0.0.0.0"
+
+# 健康检查
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://localhost:3006 || exit 1
+
+CMD ["node", "server.js"]

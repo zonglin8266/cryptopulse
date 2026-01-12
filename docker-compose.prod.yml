@@ -1,0 +1,88 @@
+# ============================================
+# CryptoPulse - 生产环境 Docker Compose
+# ============================================
+# 使用方法:
+#   docker-compose -f docker-compose.prod.yml up -d
+# ============================================
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: cryptopulse-redis
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    restart: always
+    networks:
+      - cryptopulse-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  server:
+    image: ${DOCKER_REGISTRY:-ghcr.io}/cryptopulse-server:${IMAGE_TAG:-latest}
+    container_name: cryptopulse-server
+    environment:
+      - NODE_ENV=production
+      - REDIS_URL=redis://redis:6379
+      - PORT=3005
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+    volumes:
+      - server_data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: always
+    networks:
+      - cryptopulse-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3005/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  web:
+    image: ${DOCKER_REGISTRY:-ghcr.io}/cryptopulse-web:${IMAGE_TAG:-latest}
+    container_name: cryptopulse-web
+    environment:
+      - NODE_ENV=production
+    depends_on:
+      server:
+        condition: service_healthy
+    restart: always
+    networks:
+      - cryptopulse-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3006"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  nginx:
+    image: nginx:alpine
+    container_name: cryptopulse-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - ./nginx/logs:/var/log/nginx
+    depends_on:
+      - web
+      - server
+    restart: always
+    networks:
+      - cryptopulse-network
+
+networks:
+  cryptopulse-network:
+    driver: bridge
+
+volumes:
+  redis_data:
+  server_data:

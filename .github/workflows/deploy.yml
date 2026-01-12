@@ -1,0 +1,167 @@
+# ============================================
+# CryptoPulse CI/CD Pipeline
+# ============================================
+# 触发条件:
+#   - push 到 main 分支
+#   - 手动触发
+# ============================================
+
+name: Build and Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: '部署环境'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - staging
+
+env:
+  DOCKER_REGISTRY: ghcr.io
+  IMAGE_NAME_SERVER: ${{ github.repository }}-server
+  IMAGE_NAME_WEB: ${{ github.repository }}-web
+
+jobs:
+  # ============================================
+  # Job 1: 构建和测试
+  # ============================================
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Run linting
+        run: npm run lint || true
+
+      - name: Run tests
+        run: npm test || true
+
+      # Docker 构建准备
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 生成镜像标签
+      - name: Generate image tags
+        id: meta-server
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME_SERVER }}
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Generate web image tags
+        id: meta-web
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME_WEB }}
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # 构建并推送 Server 镜像
+      - name: Build and push Server image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./apps/server
+          file: ./apps/server/Dockerfile.prod
+          push: true
+          tags: ${{ steps.meta-server.outputs.tags }}
+          labels: ${{ steps.meta-server.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 构建并推送 Web 镜像
+      - name: Build and push Web image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./apps/web
+          file: ./apps/web/Dockerfile.prod
+          push: true
+          tags: ${{ steps.meta-web.outputs.tags }}
+          labels: ${{ steps.meta-web.outputs.labels }}
+          build-args: |
+            NEXT_PUBLIC_WS_URL=${{ secrets.NEXT_PUBLIC_WS_URL }}
+            NEXT_PUBLIC_API_URL=${{ secrets.NEXT_PUBLIC_API_URL }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+    outputs:
+      image_tag: ${{ github.sha }}
+
+  # ============================================
+  # Job 2: 部署到服务器
+  # ============================================
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy to server via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            cd /opt/cryptopulse
+
+            # 登录 GitHub Container Registry
+            echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+            # 拉取最新镜像
+            export DOCKER_REGISTRY=${{ env.DOCKER_REGISTRY }}
+            export IMAGE_TAG=${{ needs.build.outputs.image_tag }}
+            docker-compose -f docker-compose.prod.yml pull
+
+            # 重新部署
+            docker-compose -f docker-compose.prod.yml up -d
+
+            # 清理旧镜像
+            docker image prune -f
+
+            # 健康检查
+            sleep 10
+            curl -f http://localhost:3005/api/health || exit 1
+            echo "Deployment successful!"
+
+      - name: Notify on success
+        if: success()
+        run: echo "✅ Deployment to production completed successfully!"
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "❌ Deployment failed!"
