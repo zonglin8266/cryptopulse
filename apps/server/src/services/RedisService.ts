@@ -322,6 +322,7 @@ export class RedisService {
 
   /**
    * 获取缓存统计
+   * 注意: 不使用 KEYS 命令，因为它在生产环境中会阻塞 Redis
    */
   async getStats(): Promise<{
     connected: boolean;
@@ -332,8 +333,9 @@ export class RedisService {
     }
 
     try {
-      const keys = await this.client.keys(`${KEY_PREFIX}*`);
-      return { connected: true, keys: keys.length };
+      // 使用 DBSIZE 代替 KEYS，O(1) 复杂度
+      const dbSize = await this.client.dbSize();
+      return { connected: true, keys: dbSize };
     } catch (error) {
       return { connected: false, keys: 0 };
     }
