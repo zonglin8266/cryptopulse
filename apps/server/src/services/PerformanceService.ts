@@ -143,7 +143,7 @@ export class PerformanceService {
     log.info('┌─────────────────────────────────────────');
     log.info('│ 📊 PerformanceService Initialized');
     log.info(`│ Timeframes: ${SUPPORTED_TIMEFRAMES.join(', ')}`);
-    log.info('│ Check Interval: 60 seconds');
+    log.info('│ Check Interval: 1 second (精确到秒)');
     log.info('└─────────────────────────────────────────');
   }
 
@@ -169,16 +169,16 @@ export class PerformanceService {
 
     this.isRunning = true;
 
-    // 每 60 秒检查一次结果
+    // 每 1 秒检查一次结果 - 精确到秒结算
     this.checkInterval = setInterval(async () => {
       await this.checkOutcomes();
-    }, 60 * 1000);
+    }, 1000);
 
     // 立即执行一次
     this.checkOutcomes();
 
     log.info('│ ✅ PerformanceService Started');
-    log.info('│ Auto-checking outcomes every 60 seconds');
+    log.info('│ Auto-checking outcomes every 1 second (精确到秒)');
   }
 
   /**
@@ -266,11 +266,10 @@ export class PerformanceService {
 
   /**
    * 检查所有待结算的信号
-   * 每分钟运行一次
+   * 每秒运行一次 - 在到期的那一秒立即使用实时价格结算
    */
   async checkOutcomes(): Promise<void> {
     const now = Date.now();
-    let totalChecked = 0;
     let totalSettled = 0;
 
     for (const tf of SUPPORTED_TIMEFRAMES) {
@@ -278,24 +277,20 @@ export class PerformanceService {
       const pendingSignals = signals.filter(s => s.status === 'PENDING');
 
       for (const signal of pendingSignals) {
-        // 检查是否到期
+        // 检查是否到期 (精确到秒)
         if (now >= signal.expireTime) {
-          totalChecked++;
-          
-          // 获取当前价格 - 使用信号对应的币种
+          // 获取当前实时价格 - 由于每秒检查，当前价格就是到期价格
           const symbolMarketService = getMarketService(signal.symbol);
-          const currentPrice = symbolMarketService.getLatestPrice(tf);
-          if (currentPrice === null) continue;
+          const exitPrice = symbolMarketService.getLatestPrice('1m');
+          if (exitPrice === null) continue;
 
           // 判断输赢
-          const isWin = this.determineOutcome(signal, currentPrice);
+          const isWin = this.determineOutcome(signal, exitPrice);
           
           // 更新信号状态
           signal.status = isWin ? 'WIN' : 'LOSS';
           signal.result = isWin ? 'WIN' : 'LOSS';
-          signal.exitPrice = currentPrice;
-
-          totalSettled++;
+          signal.exitPrice = exitPrice;
 
           totalSettled++;
 
@@ -305,7 +300,7 @@ export class PerformanceService {
             `${emoji} Signal Settled | ` +
             `${durationText} ${signal.direction} | ` +
             `Entry: $${signal.entryPrice.toLocaleString()} → ` +
-            `Exit: $${currentPrice.toLocaleString()} | ` +
+            `Exit: $${exitPrice.toLocaleString()} | ` +
             `Result: ${signal.result}`
           );
 
@@ -317,7 +312,7 @@ export class PerformanceService {
 
           // 调用 TradeDecisionService 进行 AI 复盘
           if (signal.tradeId) {
-            this.triggerAIReview(signal.tradeId, currentPrice, signal.result as 'WIN' | 'LOSS', signal);
+            this.triggerAIReview(signal.tradeId, exitPrice, signal.result as 'WIN' | 'LOSS', signal);
           }
         }
       }
@@ -329,8 +324,8 @@ export class PerformanceService {
       await this.recalculateStats(tf);
     }
 
-    if (totalChecked > 0) {
-      log.debug(`📊 Checked ${totalChecked} signals, settled ${totalSettled}`);
+    if (totalSettled > 0) {
+      log.debug(`📊 Settled ${totalSettled} signals`);
     }
   }
 

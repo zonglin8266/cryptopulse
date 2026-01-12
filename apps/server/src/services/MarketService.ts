@@ -128,37 +128,49 @@ export class MarketService {
         let allKlines: Candle[] = existingKlines || [];
         const existingCount = allKlines.length;
 
-        // Step 2: 加载最新 1000 条数据 (这是 Binance 单次请求的安全范围)
-        const latestKlines = await this.exchange.fetchOHLCV(
-          ccxtSymbol,
-          tf,
-          undefined,
-          1000
-        );
-        
-        const latestCandles: Candle[] = latestKlines.map((bar: ccxt.OHLCV) => ({
-          time: Math.floor((bar[0] as number) / 1000),
-          open: bar[1] as number,
-          high: bar[2] as number,
-          low: bar[3] as number,
-          close: bar[4] as number,
-          volume: bar[5] as number,
-        }));
-        
-        // 合并数据
-        allKlines = [...allKlines, ...latestCandles];
-        allKlines = this.deduplicateAndSort(allKlines);
+        // Step 2: 尝试加载最新数据
+        let latestCandles: Candle[] = [];
+        try {
+          const latestKlines = await this.exchange.fetchOHLCV(
+            ccxtSymbol,
+            tf,
+            undefined,
+            1000
+          );
+          
+          latestCandles = latestKlines.map((bar: ccxt.OHLCV) => ({
+            time: Math.floor((bar[0] as number) / 1000),
+            open: bar[1] as number,
+            high: bar[2] as number,
+            low: bar[3] as number,
+            close: bar[4] as number,
+            volume: bar[5] as number,
+          }));
+          
+          // 合并数据
+          allKlines = [...allKlines, ...latestCandles];
+          allKlines = this.deduplicateAndSort(allKlines);
+          
+          // 保存到文件 (包含新加载的数据)
+          await klineStorage.saveKlines(symbol, tf, allKlines);
+        } catch (apiError) {
+          // API 失败时，使用缓存数据继续
+          log.warn(`│ ⚠️ ${tf}: API failed, using cache only (${existingCount} bars)`, { error: apiError });
+        }
 
         // Step 3: 存入 priceBuffer
         const buffer = this.priceBuffers.get(tf)!;
         buffer.clear();
         allKlines.forEach(c => buffer.push(c));
 
-        // Step 4: 保存到文件 (包含新加载的数据)
-        await klineStorage.saveKlines(symbol, tf, allKlines);
-
-        log.info(`│ ✅ ${tf}: ${allKlines.length} bars ready (缓存 ${existingCount} + 最新 ${latestCandles.length})`);
-        return { tf, count: allKlines.length, success: true };
+        // 如果有数据，视为成功
+        if (allKlines.length > 0) {
+          log.info(`│ ✅ ${tf}: ${allKlines.length} bars ready (缓存 ${existingCount} + 最新 ${latestCandles.length})`);
+          return { tf, count: allKlines.length, success: true };
+        } else {
+          log.error(`│ ❌ ${tf}: No data available`);
+          return { tf, count: 0, success: false };
+        }
       } catch (error) {
         log.error(`│ ❌ ${tf}: Failed to quick load`, { error });
         return { tf, count: 0, success: false };
@@ -168,10 +180,10 @@ export class MarketService {
     const results = await Promise.all(quickLoadPromises);
     const elapsed = Date.now() - startTime;
 
-    // 检查是否全部成功
+    // 检查是否有足够的数据启动 (至少有缓存数据)
     const failed = results.filter(r => !r.success);
-    if (failed.length > 0) {
-      throw new Error(`Failed to load timeframes: ${failed.map(f => f.tf).join(', ')}`);
+    if (failed.length > 0 && failed.length === BINANCE_TIMEFRAMES.length) {
+      throw new Error(`No data available for any timeframe: ${failed.map(f => f.tf).join(', ')}`);
     }
 
     // 从 1m K线聚合生成 10m K线
@@ -743,8 +755,9 @@ export class MarketService {
       buffer.shift();
     }
 
+    // 使用 debug 级别减少日志输出频率
     const direction = state.currentPeriodCVD >= 0 ? '📈' : '📉';
-    log.info(
+    log.debug(
       `${direction} CVD [${tf}] Closed | ` +
       `Time: ${new Date(state.periodTimestamp * 1000).toLocaleTimeString()} | ` +
       `Value: ${state.currentPeriodCVD >= 0 ? '+' : ''}${state.currentPeriodCVD.toFixed(4)} | ` +
@@ -845,9 +858,9 @@ export class MarketService {
       buffer.shift();
     }
 
-    // K 线完结时输出日志
+    // K 线完结时输出日志 (使用 debug 减少频率)
     if (k.x) {
-      log.info(
+      log.debug(
         `🕯️ Kline [${tf}] Closed | ` +
         `Time: ${new Date(candle.time * 1000).toLocaleTimeString()} | ` +
         `O: ${candle.open} H: ${candle.high} L: ${candle.low} C: ${candle.close} | ` +
@@ -881,7 +894,7 @@ export class MarketService {
           if (buffer10m.length > BUFFER_MAX_LENGTH) {
             buffer10m.shift();
           }
-          log.info(
+          log.debug(
             `🕯️ Kline [10m] Closed (aggregated) | ` +
             `Time: ${new Date(current10m.time * 1000).toLocaleTimeString()} | ` +
             `O: ${current10m.open} H: ${current10m.high} L: ${current10m.low} C: ${current10m.close} | ` +
@@ -1138,6 +1151,57 @@ export class MarketService {
     const buffer = this.priceBuffers.get(tf);
     const last = buffer?.peekBack();
     return last ? last.close : null;
+  }
+
+  /**
+   * 获取指定时间点的价格 (用于二元期权结算)
+   * 查找包含该时间戳的 1m K线 的收盘价
+   * @param timestamp 时间戳 (毫秒)
+   * @returns 该时刻的价格，如果找不到则返回 null
+   */
+  getPriceAtTime(timestamp: number): number | null {
+    // 使用 1m K线来获取最精确的价格
+    const buffer = this.priceBuffers.get('1m');
+    if (!buffer || buffer.length === 0) return null;
+
+    // 将毫秒时间戳转换为秒，并对齐到分钟
+    const targetTimeSec = Math.floor(timestamp / 1000 / 60) * 60;
+    
+    // 二分查找目标 K线
+    let left = 0, right = buffer.length - 1;
+    while (left <= right) {
+      const mid = Math.floor((left + right) / 2);
+      const kline = buffer.peekAt(mid)!;
+      
+      if (kline.time === targetTimeSec) {
+        // 找到精确匹配
+        return kline.close;
+      } else if (kline.time < targetTimeSec) {
+        left = mid + 1;
+      } else {
+        right = mid - 1;
+      }
+    }
+    
+    // 如果没有精确匹配，使用最接近的那根 K线
+    // right 现在指向小于目标时间的最后一根 K线
+    if (right >= 0 && right < buffer.length) {
+      const kline = buffer.peekAt(right)!;
+      // 检查是否在合理范围内 (2分钟以内)
+      if (Math.abs(kline.time - targetTimeSec) <= 120) {
+        return kline.close;
+      }
+    }
+    
+    // 如果还找不到，检查 left 位置
+    if (left >= 0 && left < buffer.length) {
+      const kline = buffer.peekAt(left)!;
+      if (Math.abs(kline.time - targetTimeSec) <= 120) {
+        return kline.close;
+      }
+    }
+    
+    return null;
   }
 
   /**
