@@ -26,6 +26,9 @@ import {
 import { REGIME_CONFIG, type RegimeMethod } from '../config/regime.js';
 import { log } from '../utils/logger.js';
 import type { Candle } from '../types/index.js';
+import { hmmRegimeService, type HmmRegimeResponse } from './HmmRegimeService.js';
+import Database from 'better-sqlite3';
+import path from 'path';
 
 // ============================================================
 // Redis Key 定义
@@ -74,6 +77,14 @@ export class RegimeService {
   } | null = null;
 
   private currentSymbol = 'BTCUSDT';
+  
+  // HMM 行情数据
+  private hmmRegime: HmmRegimeResponse | null = null;
+  private useHmm = false; // v4.0: 禁用 HMM，直接使用指标法
+  
+  // v4.0: SQLite 行情缓存数据库
+  private regimeCacheDb: Database.Database | null = null;
+  private lastSavedTimestamp = 0; // 避免重复保存
 
   private constructor() {
     // 初始化 ccxt (普通 REST API，非 WebSocket)
@@ -104,13 +115,89 @@ export class RegimeService {
       this.regimeMethod = 'indicator';
     }
 
+    // v4.0: 初始化 SQLite 行情缓存数据库
+    this.initRegimeCacheDb();
+
     log.info('┌─────────────────────────────────────────');
     log.info('│ 🌍 RegimeService Initialized');
     log.info(`│ Method: ${this.regimeMethod}`);
     log.info(`│ Model: ${this.modelName}${this.regimeMethod === 'llm' ? (this.apiBaseUrl.includes('deepseek') ? ' (DeepSeek V3)' : ' (OpenAI)') : ''}`);
     log.info(`│ Analysis Interval: ${MACRO_ANALYSIS.INTERVAL_MS / 60000} minutes`);
+    log.info(`│ SQLite Cache: ${this.regimeCacheDb ? '✅ Connected' : '❌ Not available'}`);
     log.info('│ Status: ✅ Enabled');
     log.info('└─────────────────────────────────────────');
+  }
+
+  /**
+   * v4.0: 初始化 SQLite 行情缓存数据库
+   */
+  private initRegimeCacheDb(): void {
+    try {
+      // Docker 内路径: /app/regime-data/regime_cache.db
+      // 本地路径: apps/regime-service/data/regime_cache.db
+      const possiblePaths = [
+        '/app/regime-data/regime_cache.db',
+        path.join(process.cwd(), 'apps/regime-service/data/regime_cache.db'),
+      ];
+      
+      for (const dbPath of possiblePaths) {
+        try {
+          this.regimeCacheDb = new Database(dbPath);
+          log.info(`[RegimeService] Connected to regime cache: ${dbPath}`);
+          
+          // 确保表存在
+          this.regimeCacheDb.exec(`
+            CREATE TABLE IF NOT EXISTS regime_cache (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              symbol TEXT NOT NULL,
+              timestamp INTEGER NOT NULL,
+              regime TEXT NOT NULL,
+              confidence REAL DEFAULT 0.5,
+              created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+              UNIQUE(symbol, timestamp)
+            )
+          `);
+          this.regimeCacheDb.exec(`
+            CREATE INDEX IF NOT EXISTS idx_regime_cache_lookup 
+            ON regime_cache(symbol, timestamp DESC)
+          `);
+          
+          return;
+        } catch (e) {
+          // 尝试下一个路径
+        }
+      }
+      
+      log.warn('[RegimeService] Could not connect to regime cache database');
+    } catch (error: any) {
+      log.warn(`[RegimeService] Failed to init regime cache DB: ${error.message}`);
+    }
+  }
+
+  /**
+   * v4.0: 保存行情到 SQLite
+   * 改为每 1 分钟保存一次（与 1m K线对齐），确保实时触发能读取到最新数据
+   */
+  private saveRegimeToSqlite(regime: MarketRegime, confidence = 0.7): void {
+    if (!this.regimeCacheDb) return;
+    
+    const nowSec = Math.floor(Date.now() / 1000);
+    const alignedTs = Math.floor(nowSec / 60) * 60; // 对齐到整分
+    // 每 1 分钟保存一次
+    if (alignedTs - this.lastSavedTimestamp < 60) return;
+    
+    try {
+      const symbol = this.currentSymbol === 'BTCUSDT' ? 'BTC-USDT-SWAP' : 'ETH-USDT-SWAP';
+      const stmt = this.regimeCacheDb.prepare(`
+        INSERT OR REPLACE INTO regime_cache (symbol, timestamp, regime, confidence)
+        VALUES (?, ?, ?, ?)
+      `);
+      stmt.run(symbol, alignedTs, regime, confidence);
+      this.lastSavedTimestamp = alignedTs;
+      log.debug(`[RegimeService] Saved regime to SQLite: ${regime} at ${alignedTs}`);
+    } catch (error: any) {
+      log.debug(`[RegimeService] Failed to save regime to SQLite: ${error.message}`);
+    }
   }
 
   static getInstance(): RegimeService {
@@ -138,7 +225,7 @@ export class RegimeService {
     // 立即执行一次分析
     this.analyzeRegime();
 
-    // 设置定时分析 (每 15 分钟)
+    // 设置定时分析 (每 5 分钟，保持行情稳定性)
     this.analysisInterval = setInterval(() => {
       this.analyzeRegime();
     }, MACRO_ANALYSIS.INTERVAL_MS);
@@ -163,18 +250,23 @@ export class RegimeService {
   // ============================================================
 
   /**
-   * AI 宏观分析 - 每 15 分钟运行
+   * 宏观分析 - 每 5 分钟运行
    * 
-   * 1. 获取 1H (最近 24 根) 和 4H (最近 6 根) K线
-   * 2. 使用 GPT-4o-mini 分析大趋势
-   * 3. 输出 JSON: { regime, confidence, reason }
-   * 4. 存入 Redis
+   * v4.1: 熔断不再覆盖真实行情判断，只在信号触发层面生效
+   * 这样用户能看到真实的行情（如 BEARISH），而不是被熔断覆盖为 SIDEWAYS
    */
   async analyzeRegime(): Promise<MarketRegime> {
-    // 熔断优先
-    if (Date.now() < this.circuitBreakerExpiry) {
-      this.currentRegime = MARKET_REGIMES.VOLATILE;
-      return this.currentRegime;
+    // v4.1: 移除熔断优先逻辑，让真实行情显示给用户
+    // 熔断仅在 getCurrentRegime() 中影响信号触发，不影响行情分析
+
+    // 尝试使用 HMM 服务
+    if (this.useHmm) {
+      const hmmResult = await this.analyzeRegimeHMM();
+      if (hmmResult !== null) {
+        return hmmResult;
+      }
+      // HMM 不可用，回退到传统方法
+      log.debug('HMM unavailable, falling back to indicator method');
     }
 
     if (this.regimeMethod === 'indicator') {
@@ -182,6 +274,59 @@ export class RegimeService {
     }
     // 默认走 LLM（若不可用会被构造函数回退为指标法）
     return this.analyzeRegimeLLM();
+  }
+
+  /**
+   * HMM 行情分析
+   */
+  private async analyzeRegimeHMM(): Promise<MarketRegime | null> {
+    const startTime = Date.now();
+    try {
+      // 转换 symbol 格式: BTCUSDT -> BTC-USDT-SWAP
+      const okxSymbol = this.toOkxSymbol(this.currentSymbol);
+      
+      // 获取 HMM 行情
+      const hmmRegime = await hmmRegimeService.getCurrentRegime(okxSymbol);
+      
+      if (!hmmRegime) {
+        return null;
+      }
+
+      this.hmmRegime = hmmRegime;
+      
+      // 转换为传统 MarketRegime
+      const regime = hmmRegimeService.convertToMarketRegime(hmmRegime);
+      
+      this.currentRegime = regime;
+      this.analysisCount++;
+      this.lastAnalysisTime = Date.now();
+      this.lastAnalysisResult = {
+        regime,
+        confidence: Math.round(hmmRegime.confidence * 100),
+        reason: `HMM: ${hmmRegime.regime} (${hmmRegime.regime_cn}) | Dir: ${hmmRegime.direction}`,
+        klines1H: 0,
+        klines4H: 0,
+      };
+
+      const elapsed = Date.now() - startTime;
+      log.info(`🧠 Regime(HMM) | ${hmmRegime.regime} (${hmmRegime.regime_cn}) | Conf: ${(hmmRegime.confidence * 100).toFixed(1)}% | Dir: ${hmmRegime.direction} | Time: ${elapsed}ms`);
+      
+      this.saveRegimeToRedis(regime);
+      return regime;
+    } catch (error: any) {
+      const elapsed = Date.now() - startTime;
+      log.error(`HMM regime failed (${elapsed}ms)`, { error: error?.message || error });
+      return null;
+    }
+  }
+
+  /**
+   * 转换为 OKX 格式的交易对
+   */
+  private toOkxSymbol(symbol: string): string {
+    // BTCUSDT -> BTC-USDT-SWAP
+    const base = symbol.replace('USDT', '');
+    return `${base}-USDT-SWAP`;
   }
 
   /**
@@ -268,11 +413,8 @@ export class RegimeService {
         }
       }
 
-      // 高波动且无方向 → VOLATILE
+      // v4.0: 移除 VOLATILE，高波动且无方向也归为震荡
       let regime: MarketRegime = candidate;
-      if (volHigh && candidate === MARKET_REGIMES.SIDEWAYS) {
-        regime = MARKET_REGIMES.VOLATILE;
-      }
 
       // 最近3根投票
       const votes = this.classifyLastNBars(3, {
@@ -288,8 +430,8 @@ export class RegimeService {
         regime = votedRegime;
       }
 
-      // 若高波动且投票为震荡 → VOLATILE
-      if (volHigh && regime === MARKET_REGIMES.SIDEWAYS) regime = MARKET_REGIMES.VOLATILE;
+      // v4.0: 移除 VOLATILE，高波动也归为震荡
+      // if (volHigh && regime === MARKET_REGIMES.SIDEWAYS) regime = MARKET_REGIMES.VOLATILE;
 
       const confidence = this.computeConfidence({ now, thr, votes, volHigh, regime });
 
@@ -307,6 +449,7 @@ export class RegimeService {
       const elapsed = Date.now() - startTime;
       log.info(`🌍 Regime(ind) | Result: ${regime} | Conf: ${confidence}% | Time: ${elapsed}ms`);
       this.saveRegimeToRedis(regime);
+      this.saveRegimeToSqlite(regime, confidence / 100); // v4.0: 保存到 SQLite
       return regime;
     } catch (error: any) {
       const elapsed = Date.now() - startTime;
@@ -374,6 +517,7 @@ export class RegimeService {
       const elapsed = Date.now() - startTime;
       log.info(`🌍 Regime(llm) | Result: ${result.regime} | Conf: ${result.confidence}% | Time: ${elapsed}ms`);
       this.saveRegimeToRedis(result.regime);
+      this.saveRegimeToSqlite(result.regime, result.confidence / 100); // v4.0: 保存到 SQLite
       return result.regime;
     } catch (error: any) {
       const elapsed = Date.now() - startTime;
@@ -435,11 +579,11 @@ export class RegimeService {
       ctx.rATRSeries.length,
       ctx.bbwSeries.length,
     );
-    let votes: Record<MarketRegime, number> = {
+    // v4.0: 只记录三种行情投票
+    const votes: Record<string, number> = {
       [MARKET_REGIMES.BULLISH]: 0,
       [MARKET_REGIMES.BEARISH]: 0,
       [MARKET_REGIMES.SIDEWAYS]: 0,
-      [MARKET_REGIMES.VOLATILE]: 0,
     };
     for (let k = 0; k < n; k++) {
       const i = len - 1 - k;
@@ -469,7 +613,8 @@ export class RegimeService {
       conf += Math.max(0, (now.ker - thr.ker_trend)) * 50;
     }
     conf += (votes.votesForNew - 1) * 10; // 0..2 票
-    if (volHigh && regime !== MARKET_REGIMES.VOLATILE) conf -= 10;
+    // v4.0: 移除 VOLATILE 检查
+    if (volHigh) conf -= 10;
     return Math.max(0, Math.min(100, Math.round(conf)));
   }
 
@@ -630,7 +775,7 @@ Determine the market regime.`;
     const upper = regime?.toUpperCase();
     if (upper === 'BULLISH') return MARKET_REGIMES.BULLISH;
     if (upper === 'BEARISH') return MARKET_REGIMES.BEARISH;
-    if (upper === 'VOLATILE') return MARKET_REGIMES.VOLATILE;
+    // v4.0: 移除 VOLATILE，默认返回 SIDEWAYS
     return MARKET_REGIMES.SIDEWAYS;
   }
 
@@ -661,21 +806,24 @@ Determine the market regime.`;
 
   /**
    * 触发熔断
+   * v4.1: 熔断不再覆盖真实行情，只记录熔断状态
    */
   private triggerCircuitBreaker(amplitude: number): void {
     this.circuitBreakerExpiry = Date.now() + CIRCUIT_BREAKER.DURATION_MS;
-    this.currentRegime = MARKET_REGIMES.VOLATILE;
+    // v4.1: 不再覆盖 currentRegime，让用户看到真实行情
+    // this.currentRegime = MARKET_REGIMES.SIDEWAYS;
     this.circuitBreakerCount++;
 
     log.warn(
       `🚨 CIRCUIT BREAKER TRIGGERED! | ` +
       `Amplitude: ${amplitude.toFixed(2)}% > ${CIRCUIT_BREAKER.AMPLITUDE_THRESHOLD}% | ` +
       `Duration: ${CIRCUIT_BREAKER.DURATION_MS / 60000} minutes | ` +
-      `Expires: ${new Date(this.circuitBreakerExpiry).toLocaleTimeString()}`
+      `Expires: ${new Date(this.circuitBreakerExpiry).toLocaleTimeString()} | ` +
+      `Real Regime: ${this.currentRegime}`
     );
 
-    // 保存到 Redis
-    this.saveRegimeToRedis(MARKET_REGIMES.VOLATILE);
+    // v4.1: 不再保存 SIDEWAYS 到 Redis，保持真实行情
+    // this.saveRegimeToRedis(MARKET_REGIMES.SIDEWAYS);
   }
 
   /**
@@ -730,12 +878,10 @@ Determine the market regime.`;
 
   /**
    * 获取当前市场状态
+   * v4.1: 始终返回真实行情，熔断状态通过 isCircuitBreakerActive() 单独查询
    */
   getCurrentRegime(): MarketRegime {
-    // 如果熔断状态未过期，返回 VOLATILE
-    if (this.isCircuitBreakerActive()) {
-      return MARKET_REGIMES.VOLATILE;
-    }
+    // v4.1: 始终返回真实行情，熔断不再覆盖
     return this.currentRegime;
   }
 

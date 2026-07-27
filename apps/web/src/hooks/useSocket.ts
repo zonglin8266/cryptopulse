@@ -6,40 +6,6 @@ import { useMarketStore } from '@/stores/marketStore';
 import type { InitData, TickData, Signal, Candle } from '@/types';
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3005';
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3005';
-
-// 从 Binance 获取 K 线数据
-async function fetchKlinesFromBinance(symbol: string, interval: string, limit = 500): Promise<Candle[]> {
-  try {
-    const url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
-    const res = await fetch(url);
-    const data = await res.json();
-    
-    return data.map((k: any[]) => ({
-      time: Math.floor(k[0] / 1000),
-      open: parseFloat(k[1]),
-      high: parseFloat(k[2]),
-      low: parseFloat(k[3]),
-      close: parseFloat(k[4]),
-      volume: parseFloat(k[5]),
-    }));
-  } catch (error) {
-    console.error('Failed to fetch klines from Binance:', error);
-    return [];
-  }
-}
-
-// 时间周期转换为 Binance 格式
-const timeframeToBinanceInterval: Record<string, string> = {
-  '1m': '1m',
-  '5m': '5m',
-  '10m': '15m', // Binance 没有 10m，用 15m 替代
-  '15m': '15m',
-  '30m': '30m',
-  '1h': '1h',
-  '4h': '4h',
-  '1d': '1d',
-};
 
 // 全局单例 Socket 实例，避免 React Strict Mode 双重挂载问题
 let globalSocket: Socket | null = null;
@@ -140,18 +106,16 @@ export function useSocket() {
         if (tfData) {
           console.log(`📊 Initializing with ${currentSymbol} ${currentTf} data, klines:`, tfData.klines?.length);
           
-          // 过滤出当前币种的信号
-          const symbolSignals = (data.signals || []).filter((s: Signal) => 
-            s.symbol === currentSymbol || !s.symbol
-          );
-          console.log(`📊 Loaded ${symbolSignals.length} signals for ${currentSymbol}`);
+          // 加载所有币种的信号，不再按币种过滤
+          const allSignals = data.signals || [];
+          console.log(`📊 Loaded ${allSignals.length} signals for all symbols`);
           
           initialize({
             symbol: currentSymbol,
             timeframe: currentTf,
             klines: tfData.klines || [],
             cvd: tfData.cvd || [],
-            signals: symbolSignals,
+            signals: allSignals,
           });
         }
       } else if (data.data) {
@@ -199,28 +163,24 @@ export function useSocket() {
 
     // 新的 update 事件 (双周期) - 只更新行情数据
     socket.on('update', (payload: any) => {
-      // 获取当前选择的时间周期
       const currentTf = useMarketStore.getState().timeframe || '5m';
-      const tfData = payload.data?.[currentTf];
       
+      // 更新对应 symbol 的实时价格
+      if (payload.symbol && payload.data?.[currentTf]?.kline?.close) {
+        updateSymbolPrice(payload.symbol, payload.data[currentTf].kline.close);
+      }
+      
+      const tfData = payload.data?.[currentTf];
       if (tfData) {
-        if (tfData.kline) {
-          updateKline(tfData.kline);
-          // 更新当前 symbol 的实时价格
-          const sym = payload.symbol || useMarketStore.getState().symbol;
-          if (sym && tfData.kline.close) {
-            updateSymbolPrice(sym, tfData.kline.close);
-          }
-        }
+        if (tfData.kline) updateKline(tfData.kline);
         if (tfData.cvd) updateCvd(tfData.cvd);
         if (tfData.indicators) updateIndicators(tfData.indicators);
-        // 不在这里更新信号，信号只通过 'signal' 事件接收
       }
     });
 
     // 新信号
     socket.on('signal', (signal: Signal) => {
-      console.log('🚨 New signal:', signal.type, signal.aiApproved ? '✅' : '❌');
+      console.log('🚨 New signal:', signal.type, signal.aiApproved ? '✅' : '❌', '| session:', signal.session, '| strategyId:', signal.strategyId, '| regime:', signal.regime);
       addSignal(signal);
     });
 
@@ -242,10 +202,13 @@ export function useSocket() {
     socket.on('signalReview', (data: {
       signalTime: number;
       tradeId: string;
-      aiReview: string;
-      lessons?: string;
+      aiReview: {
+        summary: string;
+        lessonsLearned: string;
+        keyFactors?: string[];
+      };
     }) => {
-      console.log('📝 AI Review:', data.aiReview);
+      console.log('📝 AI Review:', data.aiReview?.summary);
       const { updateSignalReview } = useMarketStore.getState();
       updateSignalReview(data.signalTime, data.aiReview);
     });

@@ -144,7 +144,7 @@ function SignalHistoryItem({ signal }: SignalHistoryItemProps) {
       {signal.aiReview && (
         <div className="mt-2 pt-2 border-t border-border/50">
           <p className="text-xs text-muted-foreground">
-            <span className="font-medium">AI 总结:</span> {signal.aiReview}
+            <span className="font-medium">AI 总结:</span> {signal.aiReview.summary || ''}
           </p>
         </div>
       )}

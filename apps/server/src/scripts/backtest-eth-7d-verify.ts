@@ -6,6 +6,7 @@
 import ccxt from 'ccxt';
 import { RSI, BollingerBands, EMA, ATR, MACD } from 'technicalindicators';
 import { ETH_ELITE_STRATEGIES } from '../config/eth-strategies.js';
+import { REGIME_CONFIG } from '../config/regime.js';
 
 type Regime = 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE';
 type Session = 'asia' | 'europe' | 'us' | 'late';
@@ -23,17 +24,6 @@ const CFG = {
   symbol: 'ETH/USDT',
   lookbackDays: 7,
   holdBars: 2,
-};
-
-const REGIME_CONFIG = {
-  lookbackDaysForQuantile: 14,
-  minDwellBars: 2,
-  highVolPct: 0.75,
-  trendUpPct: 0.55,
-  trendDownPct: 0.45,
-  extremeUpPct: 0.85,
-  extremeDownPct: 0.15,
-  fourHourOpposePct: 0.6,
 };
 
 function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }

@@ -29,11 +29,12 @@ export type SignalType = 'STRONG_CALL' | 'CALL' | 'NEUTRAL' | 'PUT' | 'STRONG_PU
 // 信号结果状态
 export type SignalResult = 'pending' | 'win' | 'loss' | 'expired';
 
-// 交易时段
-export type TradingSession = 'asia' | 'europe' | 'america' | 'unknown';
+// 交易时段 (后端发送: asia/europe/us/late, 回测数据: america)
+export type TradingSession = 'asia' | 'europe' | 'us' | 'america' | 'late' | 'unknown';
 
 // 交易信号
 export interface Signal {
+  id?: string; // 用于删除操作
   type: SignalType;
   price: number;
   time: number;
@@ -51,7 +52,7 @@ export interface Signal {
   aiSummary?: string; // AI 总结
   executed?: boolean; // 是否执行
   // 二元期权相关
-  duration?: '10m' | '30m' | number; // 到期时间
+  duration?: '5m' | '10m' | '30m' | number; // 到期时间
   durationMs?: number; // 到期时间(毫秒)
   expiresAt?: number; // 到期时间戳 (time + durationMs)
   displayExpiresAt?: number; // 显示过期时间戳 (time + 30秒)
@@ -72,7 +73,8 @@ export interface Signal {
   // 新增字段
   strategyId?: string; // 策略ID/名称
   session?: TradingSession; // 交易时段
-  regime?: string; // 行情: BULLISH/BEARISH/SIDEWAYS/VOLATILE
+  regime?: string; // 行情: BULLISH/BEARISH/SIDEWAYS
+  source?: 'backtest' | 'realtime'; // 数据来源: 回测/实时预测
 }
 
 // AI 分析结果

@@ -17,6 +17,7 @@
 
 import ccxt from 'ccxt';
 import { RSI, ATR, EMA, BollingerBands, MACD } from 'technicalindicators';
+import { REGIME_CONFIG } from '../config/regime.js';
 
 type Regime = 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE';
 type Session = 'asia' | 'europe' | 'us' | 'late';
@@ -45,16 +46,6 @@ const CFG = {
   holdBars: 2, // 10m = 2×5m
   cooldownBars: 1,
   minSignals: 20, // 最小信号数才统计
-};
-
-const REGIME_CONFIG = {
-  highVolPct: 0.8,
-  trendUpPct: 0.65,
-  trendDownPct: 0.35,
-  extremeUpPct: 0.9,
-  extremeDownPct: 0.1,
-  fourHourOpposePct: 0.7,
-  minDwellBars: 3,
 };
 
 function sleep(ms: number) {

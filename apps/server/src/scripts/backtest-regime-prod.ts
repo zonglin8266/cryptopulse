@@ -7,20 +7,7 @@
 
 import ccxt from 'ccxt';
 import { RSI, ATR, EMA, BollingerBands } from 'technicalindicators';
-// Inline regime config for standalone backtest
-const REGIME_CONFIG = {
-  method: 'indicator',
-  lookbackDaysForQuantile: 45,
-  minDwellBars: 3,
-  voteWindow: 3,
-  highVolPct: 0.8,
-  lowVolPct: 0.2,
-  trendUpPct: 0.65,
-  trendDownPct: 0.35,
-  extremeUpPct: 0.9,
-  extremeDownPct: 0.1,
-  fourHourOpposePct: 0.7,
-} as const;
+import { REGIME_CONFIG } from '../config/regime.js';
 
 // ---------------- Types ----------------
 interface Candle { time: number; open: number; high: number; low: number; close: number; volume: number; }
@@ -143,8 +130,8 @@ function classifyRegime1h(klines1h: Candle[], klines4h: Candle[]): MarketRegime[
     if (cand === 'BULLISH' && m4 < 0 && Math.abs(m4) >= thrOppose && m < thr.m20_ext_up) cand = 'SIDEWAYS';
     if (cand === 'BEARISH' && m4 > 0 && Math.abs(m4) >= thrOppose && m > thr.m20_ext_down) cand = 'SIDEWAYS';
 
-    // 无方向且高波动 => VOLATILE
-    if (cand === 'SIDEWAYS' && volHigh) cand = 'VOLATILE';
+    // v4.0: 移除 VOLATILE，高波动也归为震荡 (与实盘 RegimeService 一致)
+    // if (cand === 'SIDEWAYS' && volHigh) cand = 'VOLATILE';
 
     // 最近3根投票
     let votes = { BULLISH: 0, BEARISH: 0, SIDEWAYS: 0 as any, VOLATILE: 0 } as Record<MarketRegime, number>;
@@ -160,8 +147,9 @@ function classifyRegime1h(klines1h: Candle[], klines4h: Candle[]): MarketRegime[
       const bull_ = m_ >= thr.m20_up && e20_ > e50_ && ker_ >= thr.ker_trend;
       const bear_ = m_ <= thr.m20_down && e20_ < e50_ && ker_ >= thr.ker_trend;
       if (bull_) c = 'BULLISH'; else if (bear_) c = 'BEARISH';
-      const volH_ = (r_ >= thr.ratr_high) || (b_ >= thr.bbw_high);
-      if (c === 'SIDEWAYS' && volH_) c = 'VOLATILE';
+      // v4.0: 移除 VOLATILE (与实盘一致)
+      // const volH_ = (r_ >= thr.ratr_high) || (b_ >= thr.bbw_high);
+      // if (c === 'SIDEWAYS' && volH_) c = 'VOLATILE';
       votes[c]++;
     }
     let voted: MarketRegime = Object.entries(votes).sort((a,b)=>b[1]-a[1])[0][0] as MarketRegime;

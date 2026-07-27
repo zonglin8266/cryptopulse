@@ -340,6 +340,79 @@ export class RedisService {
       return { connected: false, keys: 0 };
     }
   }
+
+  // ============================================================
+  // 冷却状态持久化 (防止服务器重启后冷却失效)
+  // ============================================================
+
+  /**
+   * 保存全局冷却时间
+   */
+  async saveGlobalCooldown(timestamp: number): Promise<void> {
+    if (!this.isConnected || !this.client) return;
+
+    try {
+      await this.client.set(`${KEY_PREFIX}cooldown:global`, timestamp.toString());
+      // 设置 30 分钟过期
+      await this.client.expire(`${KEY_PREFIX}cooldown:global`, 1800);
+    } catch (error) {
+      // 忽略错误，不影响主流程
+    }
+  }
+
+  /**
+   * 加载全局冷却时间
+   */
+  async loadGlobalCooldown(): Promise<number> {
+    if (!this.isConnected || !this.client) return 0;
+
+    try {
+      const data = await this.client.get(`${KEY_PREFIX}cooldown:global`);
+      return data ? parseInt(data) : 0;
+    } catch (error) {
+      return 0;
+    }
+  }
+
+  /**
+   * 保存币种冷却状态
+   */
+  async saveSymbolCooldown(symbol: string, lastSignalTime: number, strategyTimes: Map<string, number>): Promise<void> {
+    if (!this.isConnected || !this.client) return;
+
+    try {
+      const data = {
+        lastSignalTime,
+        strategyTimes: Object.fromEntries(strategyTimes),
+      };
+      await this.client.set(`${KEY_PREFIX}cooldown:symbol:${symbol}`, JSON.stringify(data));
+      await this.client.expire(`${KEY_PREFIX}cooldown:symbol:${symbol}`, 1800);
+    } catch (error) {
+      // 忽略错误
+    }
+  }
+
+  /**
+   * 加载币种冷却状态
+   */
+  async loadSymbolCooldown(symbol: string): Promise<{ lastSignalTime: number; strategyTimes: Map<string, number> }> {
+    if (!this.isConnected || !this.client) {
+      return { lastSignalTime: 0, strategyTimes: new Map() };
+    }
+
+    try {
+      const raw = await this.client.get(`${KEY_PREFIX}cooldown:symbol:${symbol}`);
+      if (!raw) return { lastSignalTime: 0, strategyTimes: new Map() };
+
+      const data = JSON.parse(raw);
+      return {
+        lastSignalTime: data.lastSignalTime || 0,
+        strategyTimes: new Map(Object.entries(data.strategyTimes || {})),
+      };
+    } catch (error) {
+      return { lastSignalTime: 0, strategyTimes: new Map() };
+    }
+  }
 }
 
 // 导出单例

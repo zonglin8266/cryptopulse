@@ -1,0 +1,95 @@
+# 固化自旧机运行中容器的真实配置 (docker inspect, 2026-07-17)。
+# 放在 cryptopulse 仓库根目录，docker compose 会自动与 docker-compose.yml 叠加。
+# ${NEWGUESS_DATA} 来自同目录 .env (install.sh 写入)，指向 newguess/cryptopulse-data 的绝对路径。
+# ⚠ SHADOW_ALL_MATCHES_STRATEGY_IDS 与 SHADOW_GENERATION_ID 不能改动，改了旧影子样本断链。
+
+services:
+  server:
+    volumes:
+      - ./apps/server/src:/app/src
+      - ${NEWGUESS_DATA}/server-data:/app/data
+      - ${NEWGUESS_DATA}/regime-data:/app/regime-data:ro
+      - ./apps/server/dist:/app/dist:ro
+      - ./apps/server/dist-factor-export:/app/dist-factor-export:ro
+      - ./apps/server/dist-factor-export:/apps/server/dist-factor-export:ro
+      - ./.secrets/hibt_auto_order_key:/run/secrets/hibt_auto_order_key:ro
+      - ./package-lock.json:/package-lock.json:ro
+      - ./factors-v4.json:/factors-v4.json:ro
+      - /Users/zonglin/Documents/项目/newguess/data/full-remine/remine-20260721T185713-866833-233d0f8fZ/frozen/frozen-family.json:/app/remine/frozen-family.json:ro
+    command: ["node", "dist/index.js"]
+    environment:
+      - FULL_REMINE_SHADOW_FAMILY=/app/remine/frozen-family.json
+      - FULL_REMINE_SHADOW_BAR_URL=http://127.0.0.1:8788/remine-shadow/bar
+      - FULL_REMINE_SHADOW_EVENT_URL=http://127.0.0.1:8788/remine-shadow/event
+      - HIBT_AUTO_ORDER_ENABLED=true
+      - HIBT_AUTO_ORDER_URL=http://web:3006/api/hibt/auto-signal
+      - HIBT_AUTO_ORDER_KEY_FILE=/run/secrets/hibt_auto_order_key
+      - SHADOW_ALL_MATCHES_ENABLED=true
+      - SHADOW_VENUE=OKX_SWAP
+      - SHADOW_PAYOUT=0.8
+      - SHADOW_RECORDER_URL=http://host.docker.internal:8787/shadow
+      - SHADOW_RECORDER_TIMEOUT_MS=250
+      - SHADOW_GENERATION_ID=watch-pool-b2d7930540bec7cf14b8f5d53321c83e1b21462e2195341027aeb36b6ca04ab9
+      - SHADOW_DATASET_FINGERPRINT_BTCUSDT=0a7aae3da11f24d16f38a8f21cd9605a7f91727986c6ff4a7f273a008c83602a
+      - SHADOW_DATASET_FINGERPRINT_ETHUSDT=86da9bec9d214dc9bcf5f9bf26d039f274152892ba9690e87bbb8b6f29fa9ccc
+      - SHADOW_ALL_MATCHES_STRATEGY_IDS=ngwatch_btc3_525016,ngwatch_btc3_f1809b,ngwatch_eth3_9d4a02,ngwatch_eth3_d44938,ngwatch_eth3_0d5f21,ngwatch_eth3_9db7fb,ngwatch_eth5_b784a2,ngwatch_eth5_1d486d,ngwatch_eth5_fed2fe,ngwatch_eth10_1a0cea,ngwatch_eth10_3e9fbe,ngwatch_eth10_c243c9,ngwatch_eth10_55173c,ngwatch_btc5_b7103a,ngwatch_eth3_496140,ngwatch_eth3_11960a,ngwatch_eth3_70abaf,ngwatch_eth3_b5a82f,ngwatch_eth5_ea5fa9,ngwatch_eth10_326f8c,ngwatch_eth10_6fe6c6,ngwatch_eth10_f2cf7b,ngwatch_eth15_254a9a,ngwatch_eth15_f83cc6,ngwatch_eth15_18ee1b,ngwatch_eth15_423e6a,ngwatch_btc3_bad6fa,ngwatch_btc5_e46b00,ngwatch_btc5_17ee83,ngwatch_eth3_457bd6,ngwatch_eth3_41f773,ngwatch_eth3_e9b272,ngwatch_eth5_91a3c7,ngwatch_eth10_136db7,ngwatch_eth15_fc0f60,ngwatch_btc5_f13145,ngwatch_btc5_620848,ngwatch_btc3v3_d17461,ngwatch_btc5v3_cb2da9,ngwatch_btc5v3_5eef61,ngwatch_btc10v3_a6373b,ngwatch_eth3v3_bbb389,ngwatch_eth3v3_c654d4,ngwatch_eth3v3_6bab19,ngwatch_eth3v3_939ec2,ngwatch_eth5v3_8afbf6,ngwatch_eth5v3_d44938,ngwatch_eth5v3_bf5b51,ngwatch_eth10v3_f00068,ngwatch_eth10v3_7caaf2,ngwatch_eth10v3_01b0b7,ngwatch_eth10v3_7a094d,ngwatch_eth15v3_9cd543,ngwatch_eth15v3_7c45f7,ngwatch_eth15v3_e04b8e,ngwatch_eth15v3_a1f89b,ngwatch_eth15v3_d85367,ngwatch_eth15v3_af4288,ngwatch_eth15v3_d48fb3,ngwatch_btc5v4_0b6292,ngwatch_eth5v4_2a9c51,ngwatch_eth15v4_0bf94e,ngwatch_eth15v4_484678,ngwatch_eth15v4_abcfd9,ngwatch_eth15v4_fdff86,ngwatch_eth15v4_718097
+
+  remine-shadow:
+    image: cryptopulse-server
+    container_name: newguess-remine-shadow
+    network_mode: service:server
+    working_dir: /newguess
+    command:
+      - /usr/bin/python3
+      - -m
+      - newguess
+      - full-remine
+      - shadow-serve
+      - --generation-id
+      - remine-20260721T185713-866833-233d0f8fZ
+      - --port
+      - "8788"
+      - --runtime-root
+      - /newguess
+    volumes:
+      - /Users/zonglin/Documents/项目/newguess:/newguess
+    depends_on:
+      - server
+    restart: unless-stopped
+
+  web:
+    volumes:
+      - ./apps/web/src:/app/src
+      - ./.secrets/hibt_id:/run/secrets/hibt_id:ro
+      - ./.secrets/hibt_key:/run/secrets/hibt_key:ro
+      - ./.secrets/hibt_token:/run/secrets/hibt_token:ro
+      - ./.secrets/hibt_preview_signing_key:/run/secrets/hibt_preview_signing_key:ro
+      - ./.secrets/hibt_auto_order_key:/run/secrets/hibt_auto_order_key:ro
+      - hibt_state:/app/hibt-state
+    environment:
+      # 实盘开关。旧机运行态=true (下单仍需人工过极验, 不会自动出单)。
+      # 新机冷启动验证期可先改 false, 确认后改回 true 并 docker compose up -d web
+      - HIBT_LIVE_ENABLED=true
+      - HIBT_DAILY_ORDER_LIMIT=20
+      - HIBT_MIN_PAYOUT_PERCENT=80
+      - HIBT_MAX_PREVIEW_DRIFT_BPS=2
+      - HIBT_STATE_DIR=/app/hibt-state
+      - HIBT_AUTO_ORDER_ENABLED=true
+      - HIBT_AUTO_ORDER_KEY_FILE=/run/secrets/hibt_auto_order_key
+      - HIBT_NETWORK_ISOLATED=true
+      - HIBT_ALLOWED_ORIGINS=http://localhost:3006,http://127.0.0.1:3006
+      - HIBT_API_BASE=https://api-ws.taichuwuji.com
+      - HIBT_WEB_ORIGIN=https://hibt27.com
+      - HIBT_WEB_REFERER=https://hibt27.com/
+
+  regime-service:
+    volumes:
+      - ./apps/regime-service/main.py:/app/main.py
+      - ./apps/regime-service/src:/app/src
+      - ./apps/regime-service/models:/app/models
+      - ${NEWGUESS_DATA}/regime-logs:/app/logs
+      - ${NEWGUESS_DATA}/regime-data:/app/data
+      - ${NEWGUESS_DATA}/server-data/klines:/app/klines:ro
+
+volumes:
+  hibt_state:

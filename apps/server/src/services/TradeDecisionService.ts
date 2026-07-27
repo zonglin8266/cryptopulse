@@ -27,7 +27,7 @@ import type { Signal, SignalType } from '../types/index.js';
 // ============================================================
 
 /** 交易到期时长 */
-export type TradeDuration = '10m' | '30m';
+export type TradeDuration = '3m' | '5m' | '10m' | '15m' | '30m';
 
 /** 交易方向 */
 export type TradeDirection = 'CALL' | 'PUT';
@@ -54,6 +54,24 @@ export interface MarketContext {
   mom10?: number;           // 10期动量 (%)
   volRatio?: number;        // 成交量比率
   macdHistory?: number[];   // 最近 20 条 MACD 柱状图历史
+  // 价格行为上下文 - 帮助 AI 判断
+  rsiPrev?: number | null;  // 前一根 K线的 RSI
+  rsiChange?: number;       // RSI 变化 (当前 - 前一根)
+  priceVsBBMid?: number;    // 价格距离 BB 中轨的百分比
+  recentHigh3?: number;     // 最近 3 根 K 线的最高价
+  recentLow3?: number;      // 最近 3 根 K 线的最低价
+  candlePattern?: string;   // K线形态 (doji/hammer/strong)
+  // 新增指标 - 用于 AI 决策
+  willr?: number;           // Williams %R (-100~0)
+  stochK?: number;          // Stochastic %K
+  stochD?: number;          // Stochastic %D
+  adx?: number;             // ADX趋势强度
+  cci?: number;             // CCI
+  distToHigh?: number;      // 距1h高%
+  distToLow?: number;       // 距1h低%
+  upperWick?: number;       // 上影线%
+  lowerWick?: number;       // 下影线%
+  bodyRatio?: number;       // 实体%
 }
 
 /** AI 决策结果 */
@@ -90,10 +108,14 @@ export interface TradeRecord {
   // 新增字段
   strategyId?: string;
   session?: TradingSession;
+  source?: TradeSource;  // 数据来源: backtest/realtime
 }
 
 /** 交易时段 */
 export type TradingSession = 'asia' | 'europe' | 'america';
+
+/** 数据来源 */
+export type TradeSource = 'backtest' | 'realtime';
 
 /** LanceDB 存储记录 (平坦化 + 向量) */
 interface VectorRecord {
@@ -125,6 +147,8 @@ interface VectorRecord {
   // 新增: 策略和时段
   strategyId: string;
   session: string;
+  // 新增: 数据来源 (backtest=回测, realtime=实时预测)
+  source: string;
 }
 
 // 特征向量维度
@@ -134,13 +158,50 @@ const VECTOR_DIMENSIONS = 8;
 // TradeDecisionService 实现
 // ============================================================
 
+/** AI 提供商类型 */
+export type AIProvider = 'deepseek' | 'chatanywhere';
+
+/** AI 配置 - 单个模型配置 */
+export interface AIModelConfig {
+  provider: AIProvider;
+  model: string;
+}
+
+/** AI 配置 - 分离决策和分析模型 */
+export interface AIConfig {
+  decision: AIModelConfig;   // 决策模型 (makeDecision, makeDecisionWithLossPattern)
+  analysis: AIModelConfig;   // 分析模型 (analyzeTradePatterns, reviewTrade)
+  apiKey?: string;           // 运行时动态设置的 key，优先级高于环境变量
+}
+
+/** 可用的模型列表 */
+export const AVAILABLE_MODELS: Record<AIProvider, string[]> = {
+  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+  chatanywhere: ['gpt-3.5-turbo', 'gpt-4', 'gpt-4-turbo', 'gpt-4o', 'gpt-4o-mini', 'claude-3-5-sonnet', 'grok-4-fast'],
+};
+
+/** 提供商配置 */
+const PROVIDER_CONFIG: Record<AIProvider, { baseUrl: string; envKey: string }> = {
+  deepseek: { baseUrl: 'https://api.deepseek.com/v1', envKey: 'DEEPSEEK_API_KEY' },
+  chatanywhere: { baseUrl: 'https://api.chatanywhere.tech/v1', envKey: 'CHATANYWHERE_API_KEY' },
+};
+
 export class TradeDecisionService {
   private static instance: TradeDecisionService;
   
-  // DeepSeek API
-  private apiKey: string | null = null;
-  private apiBaseUrl = 'https://api.deepseek.com/v1';
-  private modelName = 'deepseek-chat';
+  // AI API 配置 - 决策模型
+  private decisionProvider: AIProvider = 'deepseek';
+  private decisionModel = 'deepseek-chat';
+  
+  // AI API 配置 - 分析模型
+  private analysisProvider: AIProvider = 'deepseek';
+  private analysisModel = 'deepseek-chat';
+  
+  // 通用配置
+  private apiKeys: Record<AIProvider, string | null> = {
+    deepseek: null,
+    chatanywhere: null,
+  };
   
   // LanceDB
   private db: lancedb.Connection | null = null;
@@ -157,30 +218,211 @@ export class TradeDecisionService {
   // 内存缓存 - 确保回测时能立即找到刚写入的记录
   private pendingTrades = new Map<string, TradeRecord>();
 
+  // AI 配置持久化路径
+  private AI_CONFIG_PATH = path.join(process.cwd(), 'data', 'ai-config.json');
+
   private constructor() {
     this.DB_PATH = path.join(process.cwd(), 'data', 'trades');
     
-    const deepseekKey = process.env.DEEPSEEK_API_KEY;
+    // 初始化 AI 提供商配置
+    this.initializeAIProvider();
+  }
+
+  /**
+   * 初始化 AI 提供商配置
+   * 1. 加载环境变量中的 API Keys
+   * 2. 加载持久化的配置
+   * 3. 如果没有持久化配置，使用默认配置
+   */
+  private initializeAIProvider(): void {
+    // 加载环境变量中的 API Keys
+    this.apiKeys.deepseek = process.env.DEEPSEEK_API_KEY || null;
+    this.apiKeys.chatanywhere = process.env.CHATANYWHERE_API_KEY || null;
     
-    if (deepseekKey) {
-      this.apiKey = deepseekKey;
+    // 尝试加载持久化配置
+    const savedConfig = this.loadAIConfig();
+    
+    if (savedConfig?.decision && savedConfig?.analysis) {
+      // 验证配置对应的 API Key 是否存在
+      const decisionKeyOk = this.apiKeys[savedConfig.decision.provider];
+      const analysisKeyOk = this.apiKeys[savedConfig.analysis.provider];
+      
+      if (decisionKeyOk && analysisKeyOk) {
+        this.decisionProvider = savedConfig.decision.provider;
+        this.decisionModel = savedConfig.decision.model;
+        this.analysisProvider = savedConfig.analysis.provider;
+        this.analysisModel = savedConfig.analysis.model;
+        this.isEnabled = true;
+        
+        log.info('┌─────────────────────────────────────────');
+        log.info('│ 🎯 TradeDecisionService Initialized');
+        log.info(`│ 决策模型: ${this.decisionProvider}/${this.decisionModel}`);
+        log.info(`│ 分析模型: ${this.analysisProvider}/${this.analysisModel}`);
+        log.info(`│ Database: LanceDB (${this.DB_PATH})`);
+        log.info('│ Status: ✅ Enabled (从配置文件加载)');
+        log.info('└─────────────────────────────────────────');
+        return;
+      }
+      log.warn(`│ ⚠️ 配置文件存在，但 API Key 未设置，回退到默认`);
+    }
+    
+    // 默认配置：优先 DeepSeek
+    if (this.apiKeys.deepseek) {
+      this.decisionProvider = 'deepseek';
+      this.decisionModel = 'deepseek-chat';
+      this.analysisProvider = 'deepseek';
+      this.analysisModel = 'deepseek-chat';
       this.isEnabled = true;
       
       log.info('┌─────────────────────────────────────────');
       log.info('│ 🎯 TradeDecisionService Initialized');
-      log.info(`│ Model: ${this.modelName} (DeepSeek V3)`);
+      log.info(`│ 决策模型: deepseek/${this.decisionModel}`);
+      log.info(`│ 分析模型: deepseek/${this.analysisModel}`);
       log.info(`│ Database: LanceDB (${this.DB_PATH})`);
-      log.info(`│ Vector Dimensions: ${VECTOR_DIMENSIONS}`);
-      log.info('│ Features: Decision + Review + VectorSearch');
+      log.info('│ Status: ✅ Enabled');
+      log.info('└─────────────────────────────────────────');
+    } else if (this.apiKeys.chatanywhere) {
+      this.decisionProvider = 'chatanywhere';
+      this.decisionModel = 'gpt-3.5-turbo';
+      this.analysisProvider = 'chatanywhere';
+      this.analysisModel = 'gpt-3.5-turbo';
+      this.isEnabled = true;
+      
+      log.info('┌─────────────────────────────────────────');
+      log.info('│ 🎯 TradeDecisionService Initialized');
+      log.info(`│ 决策模型: chatanywhere/${this.decisionModel}`);
+      log.info(`│ 分析模型: chatanywhere/${this.analysisModel}`);
+      log.info(`│ Database: LanceDB (${this.DB_PATH})`);
       log.info('│ Status: ✅ Enabled');
       log.info('└─────────────────────────────────────────');
     } else {
       log.warn('┌─────────────────────────────────────────');
       log.warn('│ ⚠️ TradeDecisionService Disabled');
-      log.warn('│ Reason: DEEPSEEK_API_KEY not set');
+      log.warn('│ Reason: No API key set');
+      log.warn('│ Set DEEPSEEK_API_KEY or CHATANYWHERE_API_KEY');
       log.warn('│ All signals will auto-approve');
       log.warn('└─────────────────────────────────────────');
     }
+  }
+
+  /**
+   * 加载持久化的 AI 配置
+   */
+  private loadAIConfig(): AIConfig | null {
+    try {
+      if (fs.existsSync(this.AI_CONFIG_PATH)) {
+        const data = fs.readFileSync(this.AI_CONFIG_PATH, 'utf-8');
+        const config = JSON.parse(data);
+        
+        // 兼容旧格式配置 (provider/model)
+        if (config.provider && config.model && !config.decision) {
+          log.info(`│ 📂 加载 AI 配置 (旧格式): ${config.provider}/${config.model}`);
+          return {
+            decision: { provider: config.provider, model: config.model },
+            analysis: { provider: config.provider, model: config.model },
+          };
+        }
+        
+        // 新格式配置
+        if (config.decision && config.analysis) {
+          log.info(`│ 📂 加载 AI 配置:`);
+          log.info(`│   决策: ${config.decision.provider}/${config.decision.model}`);
+          log.info(`│   分析: ${config.analysis.provider}/${config.analysis.model}`);
+          return config as AIConfig;
+        }
+      }
+    } catch (e: any) {
+      log.warn(`│ ⚠️ 加载 AI 配置失败: ${e.message}`);
+    }
+    return null;
+  }
+
+  /**
+   * 保存 AI 配置到文件
+   */
+  private saveAIConfig(): void {
+    try {
+      const dataDir = path.dirname(this.AI_CONFIG_PATH);
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+      const config: AIConfig = {
+        decision: { provider: this.decisionProvider, model: this.decisionModel },
+        analysis: { provider: this.analysisProvider, model: this.analysisModel },
+      };
+      fs.writeFileSync(this.AI_CONFIG_PATH, JSON.stringify(config, null, 2));
+      log.info(`│ 💾 AI 配置已保存`);
+    } catch (e: any) {
+      log.error(`│ ❌ 保存 AI 配置失败: ${e.message}`);
+    }
+  }
+
+  /**
+   * 获取当前 AI 配置
+   */
+  getAIConfig(): AIConfig {
+    return {
+      decision: { provider: this.decisionProvider, model: this.decisionModel },
+      analysis: { provider: this.analysisProvider, model: this.analysisModel },
+    };
+  }
+
+  /**
+   * 设置 AI 配置 (运行时动态切换)
+   */
+  setAIConfig(config: Partial<AIConfig>): { success: boolean; error?: string } {
+    try {
+      // 设置决策模型
+      if (config.decision) {
+        const providerConfig = PROVIDER_CONFIG[config.decision.provider];
+        if (!providerConfig) {
+          return { success: false, error: `未知的决策提供商: ${config.decision.provider}` };
+        }
+        if (!this.apiKeys[config.decision.provider]) {
+          return { success: false, error: `${config.decision.provider} API Key 未配置` };
+        }
+        const availableModels = AVAILABLE_MODELS[config.decision.provider];
+        if (!availableModels.includes(config.decision.model)) {
+          return { success: false, error: `决策模型 ${config.decision.model} 不可用于 ${config.decision.provider}` };
+        }
+        this.decisionProvider = config.decision.provider;
+        this.decisionModel = config.decision.model;
+      }
+      
+      // 设置分析模型
+      if (config.analysis) {
+        const providerConfig = PROVIDER_CONFIG[config.analysis.provider];
+        if (!providerConfig) {
+          return { success: false, error: `未知的分析提供商: ${config.analysis.provider}` };
+        }
+        if (!this.apiKeys[config.analysis.provider]) {
+          return { success: false, error: `${config.analysis.provider} API Key 未配置` };
+        }
+        const availableModels = AVAILABLE_MODELS[config.analysis.provider];
+        if (!availableModels.includes(config.analysis.model)) {
+          return { success: false, error: `分析模型 ${config.analysis.model} 不可用于 ${config.analysis.provider}` };
+        }
+        this.analysisProvider = config.analysis.provider;
+        this.analysisModel = config.analysis.model;
+      }
+      
+      this.isEnabled = true;
+      log.info(`[AI Config] 决策: ${this.decisionProvider}/${this.decisionModel}, 分析: ${this.analysisProvider}/${this.analysisModel}`);
+      
+      // 持久化保存
+      this.saveAIConfig();
+      
+      return { success: true };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  }
+
+  /**
+   * 获取所有可用的模型列表
+   */
+  getAvailableModels(): typeof AVAILABLE_MODELS {
+    return AVAILABLE_MODELS;
   }
 
   static getInstance(): TradeDecisionService {
@@ -293,6 +535,7 @@ export class TradeDecisionService {
           textSummary: 'Initial record for schema',
           strategyId: '',
           session: 'asia',
+          source: 'realtime',
         };
         
         log.info(`│ 📝 Creating new LanceDB table: ${this.TABLE_NAME}...`);
@@ -323,7 +566,7 @@ export class TradeDecisionService {
     const direction: TradeDirection = signal.type.includes('CALL') ? 'CALL' : 'PUT';
     
     // 默认决策 (未启用时)
-    if (!this.isEnabled || !this.apiKey) {
+    if (!this.isEnabled) {
       return {
         decision: {
           approved: true,
@@ -345,17 +588,57 @@ export class TradeDecisionService {
       const queryVector = this.buildFeatureVector(direction, marketContext);
       const similarTrades = await this.vectorSearchSimilar(queryVector, 5);
       
-      // 计算该策略的历史胜率
-      const wins = strategyTrades.filter(t => t.result === 'WIN').length;
-      const losses = strategyTrades.filter(t => t.result === 'LOSS').length;
-      const historicalWinRate = strategyTrades.length > 0 
-        ? Math.round((wins / strategyTrades.length) * 100) 
-        : 50;
+      // 获取策略配置的历史胜率 (优先使用策略配置的回测胜率)
+      let historicalWinRate = 60; // 默认 60%
+      
+      // 优先从策略配置读取
+      if (strategyId) {
+        try {
+          const { strategyPersistence } = await import('./StrategyPersistence.js');
+          const strategy = strategyPersistence.getStrategy(strategyId);
+          if (strategy?.historicalWinRate && strategy.historicalWinRate > 0) {
+            historicalWinRate = Math.round(strategy.historicalWinRate);
+          }
+        } catch (e) {
+          // 忽略
+        }
+      }
+      
+      // 如果策略配置没有，则从实际交易记录计算
+      if (historicalWinRate === 60 && strategyTrades.length >= 5) {
+        const wins = strategyTrades.filter(t => t.result === 'WIN').length;
+        historicalWinRate = Math.round((wins / strategyTrades.length) * 100);
+      }
 
-      // Step 3: 构建 Prompt (传入策略历史)
-      const prompt = this.buildDecisionPrompt(signal, duration, marketContext, strategyTrades);
+      // Step 3: 构建 Prompt (传入策略历史) - 会加载策略专属的 aiInstruction
+      const prompt = await this.buildDecisionPrompt(signal, duration, marketContext, strategyTrades);
 
-      // Step 3: 调用 DeepSeek
+      // === 如果策略没有专属 AI 指令，直接批准 ===
+      if (prompt.system === '__SKIP_AI__') {
+        log.info(`🎯 Skip AI for ${signal.symbol} ${duration} ${signal.type} - 无专属指令，直接批准`);
+        
+        const autoApproveDecision: AIDecision = {
+          approved: true,
+          confidence: 60,
+          reason: '无专属AI指令，自动批准',
+          similarCases: similarTrades.length,
+          historicalWinRate,
+        };
+        
+        // 保存记录
+        await this.saveTradeToLanceDB(
+          tradeId,
+          signal,
+          duration,
+          direction,
+          marketContext,
+          autoApproveDecision
+        );
+        
+        return { decision: autoApproveDecision, tradeId };
+      }
+
+      // Step 4: 调用 DeepSeek
       log.info(`🎯 Making decision for ${signal.symbol} ${duration} ${signal.type}...`);
       
       const response = await this.callDeepSeek(prompt.system, prompt.user);
@@ -409,7 +692,7 @@ export class TradeDecisionService {
     exitPrice: number,
     result: 'WIN' | 'LOSS'
   ): Promise<AIReview | null> {
-    if (!this.isEnabled || !this.apiKey || !this.table) {
+    if (!this.isEnabled || !this.table) {
       return null;
     }
 
@@ -426,10 +709,10 @@ export class TradeDecisionService {
       // Step 2: 构建复盘 Prompt
       const prompt = this.buildReviewPrompt(trade, exitPrice, result);
 
-      // Step 3: 调用 DeepSeek
+      // Step 3: 调用 AI (使用分析模型)
       log.info(`📝 Reviewing trade ${tradeId}...`);
       
-      const response = await this.callDeepSeek(prompt.system, prompt.user);
+      const response = await this.callAI(prompt.system, prompt.user, 'analysis');
       const review = this.parseReviewResponse(response);
       
       this.reviewCount++;
@@ -450,6 +733,899 @@ export class TradeDecisionService {
       log.error('Failed to review trade', { error: error?.message || error });
       return null;
     }
+  }
+
+  /**
+   * 直接复盘 - 不依赖 LanceDB，直接根据传入数据生成复盘
+   * 用于深度模拟的回测交易
+   */
+  async reviewTradeDirectly(
+    direction: TradeDirection,
+    entryPrice: number,
+    exitPrice: number,
+    result: 'WIN' | 'LOSS',
+    duration: TradeDuration,
+    context: MarketContext,
+    strategyId?: string,
+    strategyWinRate?: number,
+    session?: string
+  ): Promise<AIReview | null> {
+    if (!this.isEnabled) {
+      return null;
+    }
+
+    const startTime = Date.now();
+
+    try {
+      // 构建临时 TradeRecord
+      const tempTrade: TradeRecord = {
+        id: 'temp-review',
+        timestamp: Date.now(),
+        symbol: 'BTCUSDT',
+        duration,
+        direction,
+        signalType: direction === 'CALL' ? 'STRONG_CALL' : 'STRONG_PUT',
+        entryPrice,
+        exitPrice,
+        result,
+        marketContext: context,
+        aiDecision: {
+          approved: true,
+          confidence: 70,
+          reason: '',
+          similarCases: 0,
+          historicalWinRate: 0,
+        },
+        aiReview: null,
+        textSummary: '',
+      };
+
+      // 构建复盘 Prompt (传入策略信息)
+      const prompt = this.buildReviewPrompt(tempTrade, exitPrice, result, strategyId, strategyWinRate, session);
+
+      // 调用 AI (使用分析模型)
+      log.info(`📝 Reviewing trade directly (strategy: ${strategyId || 'unknown'}, WR: ${strategyWinRate?.toFixed(1) || '?'}%)...`);
+      
+      const response = await this.callAI(prompt.system, prompt.user, 'analysis');
+      const review = this.parseReviewResponse(response);
+      
+      this.reviewCount++;
+      const elapsed = Date.now() - startTime;
+
+      log.info(
+        `📝 Trade Reviewed (Direct) | ` +
+        `${direction} ${duration} | ` +
+        `Result: ${result} | ` +
+        `Time: ${elapsed}ms`
+      );
+
+      return review;
+    } catch (error: any) {
+      log.error('Failed to review trade directly', { error: error?.message || error });
+      return null;
+    }
+  }
+
+  /**
+   * 分析历史交易数据，找出失败特征
+   * 返回 AI 总结的规律，用于后续决策
+   */
+  async analyzeTradePatterns(
+    tradesData: { 
+      result: 'WIN' | 'LOSS'; 
+      dir: string;      // C=CALL, P=PUT
+      price: number;    // 开仓价
+      rsi: number; 
+      rsiChg: number; 
+      pos: number; 
+      mom5: number; 
+      mom10: number;
+      bbWidth: number;
+      atr: number;
+      volRatio: number;
+      macd: number;
+      distHigh: number;  // 距1h高
+      distLow: number;   // 距1h低
+      willr: number;     // Williams %R
+      stochK: number;    // Stochastic K
+      adx: number;       // ADX
+      cci: number;       // CCI
+      vsEma: number;     // vs EMA20%
+      upWick: number;    // 上影线%
+      dnWick: number;    // 下影线%
+      body: number;      // 实体%
+      pattern: string;   // d/s/n
+      regime: string; 
+      session: string 
+    }[],
+    strategyId: string,
+    winCount: number,
+    lossCount: number,
+    direction: 'CALL' | 'PUT' = 'CALL'  // 策略方向
+  ): Promise<{
+    lossFeatures: string[];
+    winFeatures: string[];
+    rejectConditions: string[];
+    approveConditions: string[];
+    summary: string;
+  } | null> {
+    log.info(`[analyzeTradePatterns] isEnabled=${this.isEnabled}, tradesCount=${tradesData.length}`);
+    if (!this.isEnabled || tradesData.length === 0) {
+      log.warn(`[analyzeTradePatterns] Skipped: isEnabled=${this.isEnabled}, tradesCount=${tradesData.length}`);
+      return null;
+    }
+
+    const startTime = Date.now();
+    
+    try {
+      // 构建历史数据字符串 (包含所有指标)
+      const historyLines = tradesData.map(t => 
+        `${t.result === 'WIN' ? 'W' : 'L'} ${t.dir} ${t.price} ${t.rsi} ${t.rsiChg} ${t.pos} ${t.mom5} ${t.mom10} ${t.bbWidth} ${t.atr} ${t.volRatio} ${t.macd} ${t.distHigh} ${t.distLow} ${t.willr} ${t.stochK} ${t.adx} ${t.cci} ${t.vsEma} ${t.upWick} ${t.dnWick} ${t.body} ${t.pattern} ${t.regime} ${t.session}`
+      ).join('\n');
+
+      // 计算胜率
+      const winRate = winCount + lossCount > 0 ? (winCount / (winCount + lossCount) * 100).toFixed(1) : '0';
+      
+      // 放宽要求: 只要拦截的失败 > 误伤的成功 就值得
+      const minLossHit = Math.max(2, Math.ceil(lossCount * 0.25));  // 至少拦截 25% 的失败，最少2笔
+      
+      // 根据方向生成危险信号提示
+      const dangerTips = direction === 'PUT' 
+        ? `做空策略的危险信号:
+- RSIΔ > 0 (价格正在反弹)
+- W%R > -50 (不在超卖区)
+- StochK > 50 (不在超卖区)
+- Mom5 > 0 (短期上涨)
+- 上影线 > 30% (可能反转)`
+        : `做多策略的危险信号:
+- RSIΔ < 0 (价格正在下跌)
+- W%R < -50 (不在超买区)
+- StochK < 50 (不在超买区)
+- Mom5 < 0 (短期下跌)
+- 下影线 > 30% (可能反转)`;
+
+      const system = `你是量化交易分析师。分析${direction === 'PUT' ? '做空' : '做多'}策略的失败交易，找出精准的拒绝条件。
+
+## 策略信息:
+- 策略: ${strategyId}
+- 方向: **${direction === 'PUT' ? '做空(PUT)' : '做多(CALL)'}**
+- 胜/负: ${winCount}/${lossCount} (胜率${winRate}%)
+
+## ${dangerTips}
+
+## 任务:
+找出能精准拦截失败交易的条件，**必须满足 L > W**（拦截的失败数 > 误杀的成功数）
+
+## 条件格式（支持两种）:
+1. 单条件: "RSI > 65 (L:X, W:Y)"
+2. 组合条件: "RSI > 65 AND Mom5 > 0.1 (L:X, W:Y)" - 用 AND 连接多个条件
+
+## 数据格式 (空格分隔):
+结果 方向 价格 RSI RSIΔ BBPos Mom5 Mom10 BBWidth ATR VolRatio MACD DistH DistL W%R StochK ADX CCI vsEMA UpWick DnWick Body Pattern Regime Session
+
+## 指标说明:
+- RSI: 14周期RSI (30以下超卖, 70以上超买)
+- RSIΔ (RSICHG): 当前RSI - 前一根RSI
+- Mom5/Mom10 (M5/M10): 5/10根K线的价格变化%
+- UpWick/DnWick: 上/下影线占比%
+- W%R (WILLR): Williams%R (-100~0)
+- StochK: Stochastic K
+- ADX: 趋势强度
+- CCI: 商品通道指标
+
+## 历史数据 (${tradesData.length}笔):
+${historyLines}
+
+## 分析策略:
+1. 先尝试单条件，找不到 L>W 的则尝试组合条件
+2. 组合条件用 AND 连接，如: "RSI > 65 AND StochK > 90 (L:3, W:1)"
+3. 统计时必须精确计算每个条件在L和W中的命中数
+
+## 输出 JSON:
+{
+  "lossFeatures": ["失败特征1", "失败特征2"],
+  "winFeatures": ["成功特征1", "成功特征2"],
+  "rejectConditions": ["RSI > 65 AND StochK > 90 (L:3, W:1)"],
+  "summary": "20字内的失败原因"
+}`;
+
+      const user = `分析${tradesData.length}笔交易，直接输出 JSON，不要解释。`;
+
+      log.info(`📊 Analyzing ${tradesData.length} trades for patterns (使用分析模型: ${this.analysisProvider}/${this.analysisModel})...`);
+      
+      const response = await this.callAI(system, user, 'analysis');
+      
+      // 调试: 记录完整响应
+      log.info(`[analyzeTradePatterns] AI 响应长度: ${response.length}`);
+      // 转义特殊字符以便日志显示
+      const safeResponse = JSON.stringify(response.substring(0, 1000));
+      log.info(`[analyzeTradePatterns] AI 响应内容: ${safeResponse}`);
+      
+      // 解析 JSON 响应 - 处理 markdown 代码块
+      let jsonStr = response;
+      
+      // 先尝试提取 ```json ... ``` 块
+      const codeBlockMatch = response.match(/```(?:json)?\s*([\s\S]*?)```/);
+      if (codeBlockMatch) {
+        jsonStr = codeBlockMatch[1].trim();
+        log.info(`[analyzeTradePatterns] 提取代码块: ${jsonStr.substring(0, 500)}`);
+      }
+      
+      // 再尝试匹配 JSON 对象
+      const jsonMatch = jsonStr.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        log.warn(`[analyzeTradePatterns] 无法匹配 JSON。完整响应: ${response}`);
+        return null;
+      }
+      
+      let result;
+      try {
+        result = JSON.parse(jsonMatch[0]);
+      } catch (parseErr: any) {
+        log.warn(`JSON parse error: ${parseErr.message}. Content: ${jsonMatch[0].substring(0, 200)}...`);
+        return null;
+      }
+      
+      const elapsed = Date.now() - startTime;
+      
+      log.info(`📊 Pattern Analysis Complete | Time: ${elapsed}ms | Summary: ${result.summary}`);
+      
+      // 后端验证AI返回的拒绝条件 - 支持单条件和组合条件(AND)
+      let filteredRejectConditions = result.rejectConditions || [];
+      
+      // 辅助函数: 获取指标值
+      const getIndicatorValue = (trade: typeof tradesData[0], indicatorUpper: string): number | undefined => {
+        switch (indicatorUpper) {
+          case 'RSI': return trade.rsi;
+          case 'RSICHG': case 'RSIDELTA': case 'RSIΔ': return trade.rsiChg;
+          case 'MOM5': case 'M5': return trade.mom5;
+          case 'MOM10': case 'M10': return trade.mom10;
+          case 'UPWICK': return trade.upWick;
+          case 'DNWICK': return trade.dnWick;
+          case 'BODY': return trade.body;
+          case 'WILLR': case 'WR': return trade.willr;
+          case 'STOCHK': case 'STOCH': return trade.stochK;
+          case 'ADX': return trade.adx;
+          case 'CCI': return trade.cci;
+          case 'BBWIDTH': return trade.bbWidth;
+          case 'VOLRATIO': return trade.volRatio;
+          case 'ATR': return trade.atr;
+          case 'DISTHIGH': case 'DISTH': return trade.distHigh;
+          case 'DISTLOW': case 'DISTL': return trade.distLow;
+          case 'VSEMA': return trade.vsEma;
+          case 'MACD': return trade.macd;
+          case 'POS': case 'BBPOS': return trade.pos;
+          default: return undefined;
+        }
+      };
+      
+      // 辅助函数: 检查单个条件
+      const checkSingleCondition = (trade: typeof tradesData[0], condStr: string): boolean => {
+        const match = condStr.match(/([A-Za-z0-9%_]+)\s*([<>=!]+)\s*(-?[\d.]+)/);
+        if (!match) return false;
+        const [, indicator, operator, thresholdStr] = match;
+        const value = getIndicatorValue(trade, indicator.toUpperCase().replace(/[^A-Z0-9]/g, ''));
+        if (value === undefined || isNaN(value)) return false;
+        const threshold = parseFloat(thresholdStr);
+        switch (operator) {
+          case '>': return value > threshold;
+          case '>=': return value >= threshold;
+          case '<': return value < threshold;
+          case '<=': return value <= threshold;
+          case '=': case '==': return Math.abs(value - threshold) < 0.01;
+          default: return false;
+        }
+      };
+      
+      if (Array.isArray(filteredRejectConditions)) {
+        filteredRejectConditions = filteredRejectConditions.filter((cond: string) => {
+          if (!cond || cond === 'null' || cond === '') return false;
+          
+          // 移除统计部分 (L:X, W:Y)
+          const condWithoutStats = cond.replace(/\s*\(L:\d+,?\s*W:\d+\)\s*$/, '').trim();
+          
+          // 分割 AND 条件
+          const subConditions = condWithoutStats.split(/\s+AND\s+/i).map(s => s.trim()).filter(s => s);
+          if (subConditions.length === 0) {
+            log.info(`[过滤] 无法解析条件: ${cond}`);
+            return false;
+          }
+          
+          // 后端重新统计: 遍历所有交易
+          let actualL = 0, actualW = 0;
+          for (const trade of tradesData) {
+            // 所有子条件都必须满足 (AND)
+            const allMatch = subConditions.every(subCond => checkSingleCondition(trade, subCond));
+            if (allMatch) {
+              if (trade.result === 'LOSS') actualL++;
+              else actualW++;
+            }
+          }
+          
+          // 检查实际统计: L > W 且 L/W >= 1.3
+          const ratio = actualW > 0 ? actualL / actualW : actualL;
+          if (actualL <= actualW || ratio < 1.3) {
+            log.info(`[过滤] 移除低精准条件: ${cond} | L:${actualL}, W:${actualW}, 比例:${ratio.toFixed(2)}`);
+            return false;
+          }
+          
+          // 拦截的失败数至少要2笔
+          if (actualL < 2) {
+            log.info(`[过滤] 移除拦截数过少的条件: ${cond} | L:${actualL} < 2`);
+            return false;
+          }
+          
+          log.info(`[保留] 有效拒绝条件: ${cond} | 后端验证: L:${actualL} > W:${actualW}, 净收益:+${actualL - actualW}`);
+          return true;
+        });
+      }
+      
+      log.info(`[结果] AI返回的有效拒绝条件数: ${filteredRejectConditions.length}`);
+      
+      // 如果 AI 没有返回有效的 rejectConditions，穷举搜索有效组合
+      if (filteredRejectConditions.length === 0) {
+        log.info(`[补全] 开始穷举搜索有效组合条件...`);
+        
+        // 定义要搜索的指标和阈值组合 (完整版)
+        const indicatorThresholds: { name: string; thresholds: number[]; op: string }[] = [
+          // RSI系列
+          { name: 'rsi', thresholds: [55, 60, 65, 70, 75], op: '>' },
+          { name: 'rsiChg', thresholds: [0, 2, 4, 6], op: '>' },
+          // 动量系列
+          { name: 'mom5', thresholds: [0, 0.1, 0.15, 0.2, 0.25, 0.3], op: '>' },
+          { name: 'mom10', thresholds: [0, 0.1, 0.15, 0.2], op: '>' },
+          // 随机/Williams
+          { name: 'stochK', thresholds: [60, 70, 80, 90], op: '>' },
+          { name: 'willr', thresholds: [-40, -30, -20, -10], op: '>' },
+          // CCI
+          { name: 'cci', thresholds: [50, 100, 150, 200], op: '>' },
+          // 其他
+          { name: 'adx', thresholds: [25, 30, 35, 40], op: '>' },
+          { name: 'pos', thresholds: [0.1, 0.2, 0.3, 0.4], op: '>' },
+          { name: 'volRatio', thresholds: [1.5, 2, 3, 5], op: '>' },
+          { name: 'upWick', thresholds: [30, 40, 50, 60], op: '>' },
+          { name: 'body', thresholds: [60, 70, 80, 90], op: '>' },
+        ];
+        
+        // 指标名称映射
+        const nameMap: Record<string, string> = {
+          rsi: 'RSI', rsiChg: 'RSIΔ', mom5: 'Mom5', mom10: 'Mom10',
+          stochK: 'StochK', willr: 'W%R', cci: 'CCI', adx: 'ADX',
+          pos: 'BBPos', volRatio: 'VolRatio', upWick: 'UpWick', body: 'Body'
+        };
+        
+        // 生成单条件列表
+        const singleConditions: { cond: string; field: string; op: string; threshold: number }[] = [];
+        for (const { name, thresholds, op } of indicatorThresholds) {
+          for (const threshold of thresholds) {
+            singleConditions.push({ 
+              cond: `${nameMap[name]} ${op} ${threshold}`,
+              field: name,
+              op,
+              threshold
+            });
+          }
+        }
+        log.info(`[补全] 生成 ${singleConditions.length} 个单条件，将穷举 ${singleConditions.length * (singleConditions.length - 1) / 2} 种组合`);
+        
+        // 穷举所有两两组合，收集所有有效组合
+        const validCombinations: { cond: string; L: number; W: number; net: number }[] = [];
+        
+        for (let i = 0; i < singleConditions.length; i++) {
+          for (let j = i + 1; j < singleConditions.length; j++) {
+            const c1 = singleConditions[i];
+            const c2 = singleConditions[j];
+            
+            // 跳过同一指标的组合
+            if (c1.field === c2.field) continue;
+            
+            let L = 0, W = 0;
+            for (const trade of tradesData) {
+              const v1 = (trade as any)[c1.field];
+              const v2 = (trade as any)[c2.field];
+              if (v1 === undefined || v2 === undefined) continue;
+              
+              const match1 = c1.op === '>' ? v1 > c1.threshold : v1 < c1.threshold;
+              const match2 = c2.op === '>' ? v2 > c2.threshold : v2 < c2.threshold;
+              
+              if (match1 && match2) {
+                if (trade.result === 'LOSS') L++;
+                else W++;
+              }
+            }
+            
+            // 只保留 L > W 且 L >= 2 且 L/W >= 1.3 的组合
+            const ratio = W > 0 ? L / W : L;
+            if (L > W && L >= 2 && ratio >= 1.3) {
+              validCombinations.push({ 
+                cond: `${c1.cond} AND ${c2.cond}`,
+                L, W, net: L - W, ratio
+              });
+            }
+          }
+        }
+        
+        // 按 L/W 比例排序，然后按净收益，取前3个不重复的条件
+        validCombinations.sort((a, b) => (b.ratio || 0) - (a.ratio || 0) || b.net - a.net || b.L - a.L);
+        
+        // 去重: 避免条件覆盖重复的交易
+        const usedTrades = new Set<number>();
+        for (const combo of validCombinations) {
+          if (filteredRejectConditions.length >= 5) break;
+          
+          // 检查这个条件覆盖的失败交易是否已被其他条件覆盖
+          const coveredLossIndices: number[] = [];
+          tradesData.forEach((trade, idx) => {
+            if (trade.result !== 'LOSS') return;
+            // 解析条件并检查
+            const parts = combo.cond.split(' AND ');
+            let allMatch = true;
+            for (const part of parts) {
+              const match = part.match(/([A-Za-z0-9Δ%]+)\s*>\s*(-?[\d.]+)/);
+              if (!match) { allMatch = false; break; }
+              const [, indicator, thresholdStr] = match;
+              const threshold = parseFloat(thresholdStr);
+              const fieldName = Object.entries(nameMap).find(([k, v]) => v === indicator)?.[0];
+              if (!fieldName) { allMatch = false; break; }
+              const value = (trade as any)[fieldName];
+              if (value === undefined || value <= threshold) { allMatch = false; break; }
+            }
+            if (allMatch) coveredLossIndices.push(idx);
+          });
+          
+          // 如果至少有一个新的失败交易被覆盖，则添加这个条件
+          const newCovered = coveredLossIndices.filter(idx => !usedTrades.has(idx));
+          if (newCovered.length > 0) {
+            const validCond = `${combo.cond} (L:${combo.L}, W:${combo.W})`;
+            filteredRejectConditions.push(validCond);
+            newCovered.forEach(idx => usedTrades.add(idx));
+            log.info(`[补全] 找到有效组合: ${validCond} (新覆盖${newCovered.length}笔失败)`);
+          }
+        }
+        
+        if (filteredRejectConditions.length === 0) {
+          log.info(`[补全] 穷举搜索未找到有效组合 (L>W 且 L>=2)`);
+        } else {
+          log.info(`[补全] 共找到 ${filteredRejectConditions.length} 个有效组合，覆盖 ${usedTrades.size} 笔失败交易`);
+        }
+      }
+      
+      log.info(`[最终] 有效拒绝条件数: ${filteredRejectConditions.length}`);
+      
+      return {
+        lossFeatures: result.lossFeatures || [],
+        winFeatures: result.winFeatures || [],
+        rejectConditions: filteredRejectConditions,
+        approveConditions: result.approveConditions || [],
+        summary: result.summary || '',
+      };
+    } catch (error: any) {
+      log.error('Failed to analyze trade patterns', { error: error?.message || error });
+      return null;
+    }
+  }
+
+  /**
+   * 直接决策 - 不依赖 LanceDB，直接使用传入的胜率
+   * 用于深度模拟的回测交易
+   */
+  async makeDecisionDirectly(
+    signal: Signal,
+    duration: TradeDuration,
+    context: MarketContext,
+    strategyWinRate: number,
+    totalTrades: number
+  ): Promise<{ decision: AIDecision; tradeId: string }> {
+    const startTime = Date.now();
+    const tradeId = `${signal.symbol}-${duration}-${signal.time}`;
+    const direction: TradeDirection = signal.type.includes('CALL') ? 'CALL' : 'PUT';
+
+    // 未启用时默认批准
+    if (!this.isEnabled) {
+      return {
+        decision: {
+          approved: true,
+          confidence: 50,
+          reason: 'AI disabled - auto approved',
+          similarCases: 0,
+          historicalWinRate: strategyWinRate,
+        },
+        tradeId,
+      };
+    }
+
+    try {
+      // 构建虚拟的历史交易记录 (用于 Prompt)
+      const mockTrades: TradeRecord[] = [];
+      
+      // 构建 Prompt (直接使用传入的胜率)
+      const prompt = this.buildDecisionPromptWithWinRate(
+        signal, 
+        duration, 
+        context, 
+        strategyWinRate,
+        totalTrades
+      );
+
+      log.info(`🎯 Making decision directly (WR: ${strategyWinRate.toFixed(1)}%)...`);
+      
+      const response = await this.callDeepSeek(prompt.system, prompt.user);
+      const decision = this.parseDecisionResponse(response, 0, strategyWinRate);
+      
+      this.decisionCount++;
+      const elapsed = Date.now() - startTime;
+
+      log.info(
+        `🎯 Decision Made (Direct) | ` +
+        `${signal.symbol} ${duration} ${signal.type} | ` +
+        `Approved: ${decision.approved ? '✅' : '❌'} | ` +
+        `WR: ${strategyWinRate.toFixed(1)}% | ` +
+        `Time: ${elapsed}ms`
+      );
+
+      return { decision, tradeId };
+    } catch (error: any) {
+      log.error('Failed to make decision directly', { error: error?.message || error });
+      
+      return {
+        decision: {
+          approved: true,
+          confidence: 30,
+          reason: `Decision error - auto approved`,
+          similarCases: 0,
+          historicalWinRate: strategyWinRate,
+        },
+        tradeId,
+      };
+    }
+  }
+
+  /**
+   * 基于历史交易数据做决策 - 用于深度模拟
+   */
+  async makeDecisionWithLossPattern(
+    signal: Signal,
+    duration: TradeDuration,
+    context: MarketContext,
+    strategyWinRate: number,
+    totalTrades: number,
+    lossPattern?: {
+      totalTrades: number;
+      winCount: number;
+      lossCount: number;
+      loss: { avgRsi: number; avgRsiChange: number; avgPriceVsBBMid: number; avgMom5: number; bearishRatio: number; sidewaysRatio: number };
+      win: { avgRsi: number; avgRsiChange: number; avgPriceVsBBMid: number; avgMom5: number; bearishRatio: number; sidewaysRatio: number };
+      keyDifferences: string[];
+      description: string;
+      tradesData?: { result: 'WIN' | 'LOSS'; rsi: number; rsiChg: number; pos: number; mom: number; regime: string; session: string }[];
+      aiAnalysis?: {
+        lossFeatures: string[];
+        winFeatures: string[];
+        rejectConditions: string[];
+        approveConditions: string[];
+        summary: string;
+      };
+    }
+  ): Promise<{ decision: AIDecision; tradeId: string }> {
+    const startTime = Date.now();
+    const tradeId = `${signal.symbol}-${duration}-${signal.time}`;
+    const direction: TradeDirection = signal.type.includes('CALL') ? 'CALL' : 'PUT';
+
+    // 未启用或无失败特征时默认批准
+    if (!this.isEnabled || !lossPattern) {
+      return {
+        decision: {
+          approved: true,
+          confidence: 50,
+          reason: lossPattern ? 'AI disabled' : '未分析失败特征',
+          similarCases: 0,
+          historicalWinRate: strategyWinRate,
+        },
+        tradeId,
+      };
+    }
+
+    try {
+      // 构建 Prompt (使用失败特征)
+      const prompt = this.buildDecisionPromptWithLossPattern(
+        signal, 
+        duration, 
+        context, 
+        strategyWinRate,
+        totalTrades,
+        lossPattern
+      );
+
+      log.info(`🎯 Making decision with loss pattern (WR: ${strategyWinRate.toFixed(1)}%)`);
+      log.info(`🎯 RejectConditions: ${JSON.stringify(lossPattern.aiAnalysis?.rejectConditions || [])}`);
+      
+      const response = await this.callDeepSeek(prompt.system, prompt.user);
+      const decision = this.parseDecisionResponse(response, 0, strategyWinRate);
+      
+      this.decisionCount++;
+      const elapsed = Date.now() - startTime;
+
+      log.info(
+        `🎯 Decision (LossPattern) | ` +
+        `${signal.symbol} ${duration} ${signal.type} | ` +
+        `Approved: ${decision.approved ? '✅' : '❌'} | ` +
+        `WR: ${strategyWinRate.toFixed(1)}% | ` +
+        `Time: ${elapsed}ms`
+      );
+
+      return { decision, tradeId };
+    } catch (error: any) {
+      log.error('Failed to make decision with loss pattern', { error: error?.message || error });
+      
+      return {
+        decision: {
+          approved: true,
+          confidence: 30,
+          reason: `Decision error - auto approved`,
+          similarCases: 0,
+          historicalWinRate: strategyWinRate,
+        },
+        tradeId,
+      };
+    }
+  }
+
+  /**
+   * 解析拒绝条件字符串，提取可比较的数值条件
+   * 支持格式: "ADX <= 14 AND M5 > 0.1", "CCI <= 0", "StochK >= 100 AND ADX < 20"
+   */
+  private parseRejectCondition(condition: string): Array<{ indicator: string; operator: string; value: number }> {
+    const parts: Array<{ indicator: string; operator: string; value: number }> = [];
+    
+    // 分割 AND 条件
+    const subConditions = condition.split(/\s+AND\s+/i);
+    
+    for (const sub of subConditions) {
+      // 匹配 "指标名 运算符 数值" 格式
+      const match = sub.match(/([A-Za-z0-9%_]+)\s*([<>=!]+)\s*(-?[\d.]+)/);
+      if (match) {
+        const [, indicator, operator, value] = match;
+        parts.push({
+          indicator: indicator.toUpperCase().replace(/[^A-Z0-9]/g, ''),
+          operator,
+          value: parseFloat(value)
+        });
+      }
+    }
+    
+    return parts;
+  }
+
+  /**
+   * 程序化检查单个条件是否满足
+   */
+  private checkCondition(part: { indicator: string; operator: string; value: number }, context: MarketContext): boolean {
+    let actual: number | undefined;
+    const indicator = part.indicator;
+    
+    switch (indicator) {
+      case 'ADX': actual = context.adx; break;
+      case 'CCI': actual = context.cci; break;
+      case 'STOCHK': case 'STOCH': actual = context.stochK; break;
+      case 'RSI': actual = context.rsi; break;
+      case 'RSICHG': case 'RSIDELTA': actual = context.rsiChange; break;
+      case 'M5': case 'MOM5': actual = context.mom5; break;
+      case 'M10': case 'MOM10': actual = context.mom10; break;
+      case 'WILLR': case 'WR': actual = context.willr; break;
+      case 'BBWIDTH': actual = context.bbWidth; break;
+      case 'UPWICK': actual = context.upperWick; break;
+      case 'DNWICK': actual = context.lowerWick; break;
+      case 'BODY': actual = context.bodyRatio; break;
+      default: return false;
+    }
+    
+    if (actual === undefined || actual === null || isNaN(actual)) return false;
+    
+    const { operator, value } = part;
+    switch (operator) {
+      case '<': return actual < value;
+      case '<=': return actual <= value;
+      case '>': return actual > value;
+      case '>=': return actual >= value;
+      case '=': case '==': return Math.abs(actual - value) < 0.01;
+      case '!=': case '<>': return Math.abs(actual - value) >= 0.01;
+      default: return false;
+    }
+  }
+
+  /**
+   * 程序化评估所有拒绝条件
+   */
+  private evaluateRejectConditions(conditions: string[], context: MarketContext): { hit: boolean; matchedConditions: string[]; details: string[] } {
+    const matchedConditions: string[] = [];
+    const details: string[] = [];
+    
+    for (const condition of conditions) {
+      if (!condition || condition === 'null' || condition.toLowerCase().includes('null')) continue;
+      
+      const parts = this.parseRejectCondition(condition);
+      if (parts.length === 0) continue;
+      
+      const allMatch = parts.every(part => this.checkCondition(part, context));
+      
+      if (allMatch) {
+        matchedConditions.push(condition);
+        const detail = parts.map(p => {
+          let actual: number | undefined;
+          switch (p.indicator) {
+            case 'ADX': actual = context.adx; break;
+            case 'CCI': actual = context.cci; break;
+            case 'STOCHK': case 'STOCH': actual = context.stochK; break;
+            case 'RSI': actual = context.rsi; break;
+            case 'M5': case 'MOM5': actual = context.mom5; break;
+            case 'M10': case 'MOM10': actual = context.mom10; break;
+            case 'WILLR': case 'WR': actual = context.willr; break;
+            default: actual = undefined;
+          }
+          return `${p.indicator}=${actual?.toFixed?.(1) ?? '?'}`;
+        }).join(', ');
+        details.push(`${condition} → ${detail}`);
+      }
+    }
+    
+    return { hit: matchedConditions.length > 0, matchedConditions, details };
+  }
+
+  /**
+   * 构建决策 Prompt - 程序化判断条件，AI只做最终确认
+   */
+  private buildDecisionPromptWithLossPattern(
+    signal: Signal,
+    duration: TradeDuration,
+    context: MarketContext,
+    winRate: number,
+    totalTrades: number,
+    lossPattern: {
+      totalTrades: number;
+      winCount: number;
+      lossCount: number;
+      loss: { avgRsi: number; avgRsiChange: number; avgPriceVsBBMid: number; avgMom5: number; bearishRatio: number; sidewaysRatio: number };
+      win: { avgRsi: number; avgRsiChange: number; avgPriceVsBBMid: number; avgMom5: number; bearishRatio: number; sidewaysRatio: number };
+      keyDifferences: string[];
+      description: string;
+      tradesData?: { result: 'WIN' | 'LOSS'; rsi: number; rsiChg: number; pos: number; mom: number; regime: string; session: string }[];
+      aiAnalysis?: {
+        lossFeatures: string[];
+        winFeatures: string[];
+        rejectConditions: string[];
+        approveConditions: string[];
+        summary: string;
+      };
+    }
+  ): { system: string; user: string } {
+    const direction = signal.type.includes('CALL') ? '做多' : '做空';
+
+    // 获取拒绝条件
+    const rejectConditions = lossPattern.aiAnalysis?.rejectConditions || [];
+    const validConditions = rejectConditions.filter(c => c && c !== 'null' && !c.toLowerCase().includes('null'));
+    
+    // 没有有效拒绝条件时，直接批准
+    // 策略本身已经通过回测验证，没有找到有效拒绝条件说明很难通过简单规则提升胜率
+    if (validConditions.length === 0) {
+      log.info(`✅ 无有效拒绝条件，依据策略原始胜率${winRate.toFixed(0)}%批准`);
+      const system = `你是BTC二元期权交易审核员。
+
+## 策略胜率: ${winRate.toFixed(0)}%
+## AI分析结果: 未发现有效拒绝条件 (L>W)
+
+批准该交易，依据策略原始胜率执行。
+
+输出: {"approved": true, "confidence": 65, "reason": "无有效拒绝条件"}`;
+      return { system, user: `批准该交易` };
+    }
+
+    // 程序化判断条件
+    const evaluation = this.evaluateRejectConditions(validConditions, context);
+    
+    if (evaluation.hit) {
+      log.info(`🚫 Condition HIT: ${evaluation.matchedConditions.join(', ')} | ${evaluation.details.join(' | ')}`);
+    } else {
+      log.info(`✅ No condition matched, will approve`);
+    }
+    
+    const ai = lossPattern.aiAnalysis!;
+    
+    // 命中拒绝条件
+    if (evaluation.hit) {
+      const system = `你是BTC${direction}策略的交易审核员。策略胜率${winRate.toFixed(0)}%。
+
+## 程序已判断：该信号命中拒绝条件！
+命中条件: ${evaluation.matchedConditions.join('; ')}
+实际数值: ${evaluation.details.join('; ')}
+
+## 请输出拒绝决策:
+{"approved": false, "confidence": 75, "reason": "命中: ${evaluation.matchedConditions[0].substring(0, 15)}..."}`;
+      
+      return { system, user: `该信号已被程序判定命中拒绝条件，请输出拒绝决策。` };
+    }
+    
+    // 未命中，批准
+    const system = `你是BTC${direction}策略的交易审核员。策略胜率${winRate.toFixed(0)}%。
+
+## 程序已判断：该信号未命中任何拒绝条件
+
+## 拒绝条件列表 (均未命中):
+${validConditions.map((c, i) => `${i + 1}. ${c}`).join('\n')}
+
+## 历史总结
+${ai.summary || '无'}
+
+## 请输出批准决策:
+{"approved": true, "confidence": 70, "reason": "未命中拒绝条件"}`;
+    
+    return { system, user: `该信号未命中任何拒绝条件，请输出批准决策。` };
+  }
+
+  /**
+   * 构建决策 Prompt - 使用价格行为上下文做精准判断
+   */
+  private buildDecisionPromptWithWinRate(
+    signal: Signal,
+    duration: TradeDuration,
+    context: MarketContext,
+    winRate: number,
+    totalTrades: number
+  ): { system: string; user: string } {
+    const direction = signal.type.includes('CALL') ? '看涨' : '看跌';
+    const strategy = signal.strategyId || signal.reasons?.[0] || 'unknown';
+    
+    // 分析策略类型
+    const isRsiOversold = strategy.includes('RSI超卖') || strategy.includes('超卖');
+    const isRsiOverbought = strategy.includes('RSI超买') || strategy.includes('超买');
+    const isSidewaysStrategy = strategy.includes('震荡') || context.regime === 'SIDEWAYS';
+    
+    // 计算失败率
+    const lossRate = Math.round(100 - winRate);
+
+    // 核心提示词 - 基于价格行为上下文
+    const system = `你是BTC二元期权交易审核员。
+
+## 策略信息:
+- 策略: ${strategy}
+- 历史胜率: ${winRate.toFixed(1)}% (共${totalTrades}笔, 约${lossRate}%会失败)
+- 方向: ${direction}
+
+## 你的任务:
+策略已通过回测验证。你需要识别出那${lossRate}%可能失败的交易。
+
+## 失败特征 (基于价格行为):
+${isRsiOversold ? `1. RSI已回升: RSI变化>5说明已开始反弹，进场太晚
+2. 价格已反弹: 价格已离开BB下轨，靠近中轨(>-0.3%)
+3. 趋势矛盾: 行情BEARISH且动量严重为负(<-0.5%)` : 
+`1. RSI极端追高/追低: ${direction === '看涨' ? 'RSI>70追高' : 'RSI<30追低'}
+2. 动量耗尽: 动量与方向相反
+3. 行情矛盾: ${direction === '看涨' ? 'BEARISH行情做多' : 'BULLISH行情做空'}`}
+
+## 关键上下文指标:
+- RSI变化: 当前RSI - 前一根RSI (正=在回升, 负=在下降)
+- 价格位置: 距离BB中轨的% (负=在中轨下方, 正=在中轨上方)
+
+## 输出:
+{"approved": true/false, "confidence": 50-90, "reason": "25字以内"}`;
+    
+    const rsi = context.rsi?.toFixed(1) ?? 'N/A';
+    const rsiPrev = context.rsiPrev?.toFixed(1) ?? 'N/A';
+    const rsiChange = context.rsiChange?.toFixed(1) ?? '0';
+    const priceVsBBMid = context.priceVsBBMid?.toFixed(2) ?? '0';
+    const mom5 = context.mom5?.toFixed(2) ?? 'N/A';
+    const candlePattern = context.candlePattern ?? 'normal';
+
+    const user = `策略: ${strategy} | 方向: ${direction}
+行情: ${context.regime} | K线形态: ${candlePattern}
+
+指标:
+- RSI: ${rsi} (前一根: ${rsiPrev}, 变化: ${rsiChange})
+- 价格位置: 距BB中轨 ${priceVsBBMid}%
+- 动量5期: ${mom5}%
+
+请判断此交易是否属于那${lossRate}%可能失败的情况。`;
+
+    return { system, user };
   }
 
   // ============================================================
@@ -661,33 +1837,63 @@ export class TradeDecisionService {
       // 新增字段
       strategyId: r.strategyId || undefined,
       session: (r.session as TradingSession) || undefined,
+      source: (r.source as 'backtest' | 'realtime') || undefined,
     };
   }
 
   // ============================================================
-  // DeepSeek API 调用
+  // AI API 调用
   // ============================================================
 
-  private async callDeepSeek(systemPrompt: string, userPrompt: string): Promise<string> {
-    const timeoutMs = 15000;
+  /** AI 调用用途 */
+  private readonly AI_PURPOSE = {
+    DECISION: 'decision',   // 决策 (makeDecision, makeDecisionWithLossPattern)
+    ANALYSIS: 'analysis',   // 分析 (analyzeTradePatterns, reviewTrade)
+  } as const;
+
+  /**
+   * 统一的 AI API 调用方法
+   * @param systemPrompt 系统提示词
+   * @param userPrompt 用户提示词
+   * @param purpose 用途: 'decision' 或 'analysis'
+   */
+  private async callAI(
+    systemPrompt: string, 
+    userPrompt: string, 
+    purpose: 'decision' | 'analysis' = 'decision'
+  ): Promise<string> {
+    // 分析任务需要更长时间 (reasoner 模型需要思考)
+    const timeoutMs = purpose === 'analysis' ? 120000 : 15000;  // 分析 2分钟，决策 15秒
+    const maxTokens = purpose === 'analysis' ? 4000 : 800;      // 分析需要更多 token
+    
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
+    // 根据用途选择模型
+    const provider = purpose === 'decision' ? this.decisionProvider : this.analysisProvider;
+    const model = purpose === 'decision' ? this.decisionModel : this.analysisModel;
+    const apiKey = this.apiKeys[provider];
+    const baseUrl = PROVIDER_CONFIG[provider].baseUrl;
+
+    if (!apiKey) {
+      throw new Error(`${provider} API Key 未配置`);
+    }
+
     try {
-      const response = await fetch(`${this.apiBaseUrl}/chat/completions`, {
+      const response = await fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.apiKey}`,
+          'Authorization': `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model: this.modelName,
+          model,
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userPrompt },
           ],
           temperature: 0.3,
-          max_tokens: 500,
+          max_tokens: maxTokens,
         }),
         signal: controller.signal,
       });
@@ -699,26 +1905,36 @@ export class TradeDecisionService {
       }
 
       const data = await response.json() as {
-        choices?: { message?: { content?: string } }[];
+        choices?: { message?: { content?: string; reasoning_content?: string } }[];
       };
 
-      return data.choices?.[0]?.message?.content || '';
+      // deepseek-reasoner 模型返回 reasoning_content，其他模型返回 content
+      const message = data.choices?.[0]?.message;
+      return message?.content || message?.reasoning_content || '';
     } catch (error: any) {
       clearTimeout(timeoutId);
       throw error;
     }
   }
 
+  /**
+   * 兼容旧的 callDeepSeek 方法
+   * 默认使用决策模型
+   */
+  private async callDeepSeek(systemPrompt: string, userPrompt: string): Promise<string> {
+    return this.callAI(systemPrompt, userPrompt, 'decision');
+  }
+
   // ============================================================
   // Prompt 构建
   // ============================================================
 
-  private buildDecisionPrompt(
+  private async buildDecisionPrompt(
     signal: Signal,
     duration: TradeDuration,
     context: MarketContext,
     similarTrades: TradeRecord[]
-  ): { system: string; user: string } {
+  ): Promise<{ system: string; user: string }> {
     // 计算历史胜率
     const completedTrades = similarTrades.filter(t => t.result === 'WIN' || t.result === 'LOSS');
     const wins = completedTrades.filter(t => t.result === 'WIN').length;
@@ -753,113 +1969,171 @@ export class TradeDecisionService {
     }
 
     const direction = signal.type.includes('CALL') ? '看涨' : '看跌';
-    const strategy = signal.strategyId || signal.reasons?.[0] || 'unknown';
-
-    // 核心提示词 - 根据历史数据和技术指标判断
-    const system = `你是二元期权交易信号审核员。根据该策略的历史交易记录和当前技术指标判断是否执行。
-
-## 核心决策依据 (按优先级):
-1. ⭐ 策略历史胜率 (最重要):
-   - 胜率>=60% 且样本>=3 → 倾向批准
-   - 胜率<45% 且样本>=3 → 倾向拒绝
-   - 无历史数据 → 根据技术指标判断
-
-2. 技术指标确认:
-   - RSI: 30-70区间正常，超买超卖谨慎
-   - MACD走势: 与方向一致加分
-   - 动量: 与方向一致加分
-   - BB带宽: <0.3%波动太小拒绝
-
-3. 拒绝条件 (任一满足则拒):
-   - 看涨且RSI>75
-   - 看跌且RSI<25
-   - BB带宽<0.3%
-   - 策略胜率<40%且样本>=5
-
-## 输出格式:
-{"approved": true/false, "confidence": 50-90, "reason": "20字以内"}`;
+    const strategyId = signal.strategyId || signal.reasons?.[0]?.match(/^\[([^\]]+)\]/)?.[1] || '';
+    const strategyName = signal.strategyName || signal.reasons?.[0] || 'unknown';
     
-    // 构建完整技术指标字符串
-    const rsi = context.rsi?.toFixed(1) ?? 'N/A';
-    const bbPos = context.bollingerPosition || 'middle';
-    const bbWidth = context.bbWidth?.toFixed(2) ?? 'N/A';
-    const macdHist = context.macdHist?.toFixed(2) ?? 'N/A';
-    const mom5 = context.mom5?.toFixed(2) ?? 'N/A';
-    const mom10 = context.mom10?.toFixed(2) ?? 'N/A';
-    const cvd = context.cvd >= 0 ? `+${context.cvd.toFixed(0)}` : context.cvd.toFixed(0);
-    const atrPct = context.atrPercent?.toFixed(3) ?? 'N/A';
-    const volRatio = context.volRatio?.toFixed(2) ?? 'N/A';
-    const priceVsEma = context.ema20 
-      ? ((context.price - context.ema20) / context.ema20 * 100).toFixed(2) 
-      : 'N/A';
+    // 计算应拒绝的比例 (如果胜率 65%，应该拒绝约 35% 的信号)
+    const rejectRate = historicalWinRate > 0 ? (100 - historicalWinRate) : 35;
+    const winRateInfo = historicalWinRate > 0 ? `${historicalWinRate}%` : '未知';
 
-    // MACD 历史走势 (最近 20 根)
-    let macdTrend = 'N/A';
-    if (context.macdHistory && context.macdHistory.length >= 5) {
-      const recent = context.macdHistory.slice(-5);
-      const increasing = recent.every((v, i) => i === 0 || v >= recent[i - 1]);
-      const decreasing = recent.every((v, i) => i === 0 || v <= recent[i - 1]);
-      const allPositive = recent.every(v => v > 0);
-      const allNegative = recent.every(v => v < 0);
-      
-      if (increasing && allPositive) macdTrend = '持续上升(多头)';
-      else if (decreasing && allNegative) macdTrend = '持续下降(空头)';
-      else if (increasing) macdTrend = '上升中';
-      else if (decreasing) macdTrend = '下降中';
-      else macdTrend = '震荡';
+    // === 尝试获取策略自身的 aiInstruction ===
+    let aiInstruction: {
+      lossFeatures?: string[];
+      winFeatures?: string[];
+      rejectConditions?: string[];
+      approveConditions?: string[];
+      summary?: string;
+    } | null = null;
+    
+    if (strategyId) {
+      try {
+        const { strategyPersistence } = await import('./StrategyPersistence.js');
+        const strategy = strategyPersistence.getStrategy(strategyId);
+        if (strategy?.aiInstruction) {
+          aiInstruction = strategy.aiInstruction;
+          log.info(`[AI决策] 使用策略 ${strategyId} 的专属 AI 指令`);
+        }
+      } catch (e) {
+        // 忽略加载失败
+      }
+    }
+
+    // === 如果没有策略专属指令，返回 null 表示跳过 AI 决策 ===
+    if (!aiInstruction || !aiInstruction.rejectConditions?.length) {
+      log.info(`[无AI指令] 策略 ${strategyId} 无专属 AI 指令，跳过 AI 决策`);
+      // 返回特殊标记，让调用方知道要跳过
+      return { system: '__SKIP_AI__', user: '' };
+    }
+
+    // === 使用与深度模拟相同的程序化判断逻辑 ===
+    // 过滤掉行情相关条件
+    const regimeKeywords = ['行情', 'SIDEWAYS', 'BULLISH', 'BEARISH', 'VOLATILE', '震荡', '上涨行情', '下跌行情', '趋势行情'];
+    const filterRegimeContent = (items: string[] | undefined): string[] => {
+      if (!items) return [];
+      return items.filter(item => !regimeKeywords.some(kw => item.includes(kw)));
+    };
+    
+    const rejectConditions = filterRegimeContent(aiInstruction.rejectConditions);
+    const validConditions = rejectConditions.filter(c => c && c !== 'null' && !c.toLowerCase().includes('null'));
+    
+    // 没有有效拒绝条件时，直接批准
+    if (validConditions.length === 0) {
+      log.info(`✅ 无有效拒绝条件，依据策略原始胜率${winRateInfo}批准`);
+      const system = `你是BTC二元期权交易审核员。
+
+## 策略胜率: ${winRateInfo}
+## AI分析结果: 未发现有效拒绝条件 (L>W)
+
+批准该交易，依据策略原始胜率执行。
+
+输出: {"approved": true, "confidence": 65, "reason": "无有效拒绝条件"}`;
+      return { system, user: `批准该交易` };
+    }
+
+    // 程序化判断条件
+    const evaluation = this.evaluateRejectConditions(validConditions, context);
+    
+    if (evaluation.hit) {
+      log.info(`🚫 Condition HIT: ${evaluation.matchedConditions.join(', ')} | ${evaluation.details.join(' | ')}`);
+    } else {
+      log.info(`✅ No condition matched, will approve`);
     }
     
-    // MACD 柱状图历史 (简化显示)
-    const macdHistoryStr = context.macdHistory && context.macdHistory.length > 0
-      ? context.macdHistory.slice(-10).map(v => v >= 0 ? '+' : '-').join('')
-      : 'N/A';
+    const filteredSummary = aiInstruction.summary ? 
+      (regimeKeywords.some(kw => aiInstruction.summary!.includes(kw)) ? '' : aiInstruction.summary) : '';
+    
+    // 命中拒绝条件
+    if (evaluation.hit) {
+      const system = `你是BTC${direction}策略的交易审核员。策略胜率${winRateInfo}。
 
-    const user = `策略: ${strategy}
-方向: ${direction} | 周期: ${duration} | 行情: ${context.regime}
+## 程序已判断：该信号命中拒绝条件！
+命中条件: ${evaluation.matchedConditions.join('; ')}
+实际数值: ${evaluation.details.join('; ')}
 
-技术指标:
-- RSI(14): ${rsi}
-- BB位置: ${bbPos} | 带宽: ${bbWidth}%
-- MACD柱: ${macdHist} | 走势: ${macdTrend}
-- MACD历史(10): ${macdHistoryStr}
-- 动量: 5期=${mom5}% | 10期=${mom10}%
-- 价格vsEMA20: ${priceVsEma}%
-- CVD: ${cvd}
-- ATR%: ${atrPct}%
-- 成交量比: ${volRatio}x
-${historySection ? `\n${historySection}` : ''}`;
+## 请输出拒绝决策:
+{"approved": false, "confidence": 75, "reason": "命中: ${evaluation.matchedConditions[0].substring(0, 15)}..."}`;
+      
+      return { system, user: `该信号已被程序判定命中拒绝条件，请输出拒绝决策。` };
+    }
+    
+    // 未命中，批准
+    const system = `你是BTC${direction}策略的交易审核员。策略胜率${winRateInfo}。
 
-    return { system, user };
+## 程序已判断：该信号未命中任何拒绝条件
+
+## 拒绝条件列表 (均未命中):
+${validConditions.map((c, i) => `${i + 1}. ${c}`).join('\n')}
+
+## 历史总结
+${filteredSummary || '无'}
+
+## 请输出批准决策:
+{"approved": true, "confidence": 70, "reason": "未命中拒绝条件"}`;
+    
+    return { system, user: `该信号未命中任何拒绝条件，请输出批准决策。` };
   }
 
   private buildReviewPrompt(
     trade: TradeRecord,
     exitPrice: number,
-    result: 'WIN' | 'LOSS'
+    result: 'WIN' | 'LOSS',
+    strategyId?: string,
+    strategyWinRate?: number,
+    session?: string
   ): { system: string; user: string } {
     const priceChange = ((exitPrice - trade.entryPrice) / trade.entryPrice * 100).toFixed(3);
-    const aiDecisionCorrect = (trade.aiDecision.approved && result === 'WIN') || 
-                              (!trade.aiDecision.approved && result === 'LOSS');
     const direction = trade.direction === 'CALL' ? '看涨' : '看跌';
     const priceDir = exitPrice > trade.entryPrice ? '上涨' : '下跌';
+    const rsi = trade.marketContext.rsi?.toFixed(0) || '?';
+    const regime = trade.marketContext.regime || 'SIDEWAYS';
+    const strategyName = strategyId || '未知策略';
+    const winRateStr = strategyWinRate !== undefined ? `${strategyWinRate.toFixed(1)}%` : '未知';
+    // 时段转换为中文
+    const sessionMap: Record<string, string> = {
+      'asia': '亚盘', 'europe': '欧盘', 'us': '美盘', 'late': '晚盘', 'america': '美盘'
+    };
+    const sessionStr = session ? (sessionMap[session] || session) : '未知';
+    // 行情转换为中文
+    const regimeMap: Record<string, string> = {
+      'BULLISH': '看涨', 'BEARISH': '看跌', 'SIDEWAYS': '震荡', 'VOLATILE': '高波动'
+    };
+    const regimeStr = regimeMap[regime] || regime;
 
-    // 重新设计: 更简洁、更实用的复盘提示词
-    const system = `你是BTC二元期权复盘分析师。给出简短、可操作的分析。
+    // 更详细的复盘提示词 - 强调具体数据和可操作经验
+    const system = `你是BTC二元期权复盘分析师。根据本次交易的具体数据分析原因。
 
-## 输出规则:
-- summary: 1句话说明为什么${result === 'WIN' ? '赢' : '输'} (15字内)
-- lessonsLearned: 下次遇到相同情况应该怎么做 (20字内)
-- keyFactors: 2个关键因素 (4字以内/个)
+## 本次交易数据:
+- 策略: ${strategyName} (历史胜率${winRateStr})
+- 时段: ${sessionStr} | 行情: ${regimeStr}
+- 方向: ${direction} | RSI: ${rsi}
+- 结果: ${result === 'WIN' ? '胜利' : '失败'}
 
-## 分析思路:
-${result === 'LOSS' ? `- 这笔${direction}亏了，价格${priceDir}${Math.abs(parseFloat(priceChange))}%
-- 思考: 是进场时机错误? RSI已超买超卖? 波动太小? 大趋势反转?` : `- 这笔${direction}赢了，价格${priceDir}${Math.abs(parseFloat(priceChange))}%
-- 思考: 什么指标预测准确? 时机为什么好?`}
+## 你的任务:
+${result === 'WIN' ? `分析成功原因:
+1. ${sessionStr}+${regimeStr}行情下做${direction}为什么能赢?
+2. RSI=${rsi}这个数值在此场景下是否理想?` : `分析失败原因:
+1. ${sessionStr}+${regimeStr}行情下做${direction}为什么输?
+2. RSI=${rsi}是否在此场景下不合适? 应该要求RSI在什么范围?`}
 
-返回JSON: {"summary":"...","lessonsLearned":"...","keyFactors":["...","..."]}`;
+## 输出要求:
+1. summary: 用具体数据说明原因，如"美盘震荡RSI=47做多动量不足"
+2. lessonsLearned: 给出可操作的调整建议，如"震荡行情需RSI<35才应做多"
 
-    const user = `${trade.symbol} ${trade.duration} ${direction} | RSI:${trade.marketContext.rsi?.toFixed(0) || '?'} | ${trade.marketContext.regime}
-开仓:$${trade.entryPrice.toFixed(2)} → 平仓:$${exitPrice.toFixed(2)} (${priceChange}%) | ${result}`;
+## JSON格式:
+{
+  "summary": "包含具体数据的原因分析 (25字内)",
+  "lessonsLearned": "可操作的调整建议，包含具体数值 (35字内)",
+  "keyFactors": ["关键因素1", "关键因素2"]
+}`;
+
+    const user = `交易详情:
+- 策略: ${strategyName} (历史胜率: ${winRateStr})
+- 方向: ${direction} | 周期: ${trade.duration}
+- 时段: ${sessionStr} | 行情: ${regimeStr}
+- RSI: ${rsi}
+- 开仓: $${trade.entryPrice.toFixed(2)}
+- 平仓: $${exitPrice.toFixed(2)} (${priceDir}${Math.abs(parseFloat(priceChange))}%)
+- 结果: ${result === 'WIN' ? '胜利 ✓' : '失败 ✗'}`;
 
     return { system, user };
   }
@@ -959,6 +2233,87 @@ ${result === 'LOSS' ? `- 这笔${direction}亏了，价格${priceDir}${Math.abs(
   // ============================================================
 
   /**
+   * 保存已结算的交易到 LanceDB (不需要 AI 决策)
+   * 用于实时预测信号结算后的存储
+   */
+  async saveSettledTrade(params: {
+    id: string;
+    timestamp: number;
+    symbol: string;
+    duration: TradeDuration;
+    direction: TradeDirection;
+    signalType: string;
+    entryPrice: number;
+    exitPrice: number;
+    result: 'WIN' | 'LOSS';
+    regime: string;
+    rsi: number | null;
+    cvd: number;
+    bollingerPosition: string | null;
+    aiApproved: boolean;
+    aiConfidence: number;
+    aiReason: string;
+    strategyId: string;
+    session: string;
+    source: TradeSource;  // 'backtest' | 'realtime'
+  }): Promise<boolean> {
+    if (!this.table) {
+      log.warn('[TradeDecisionService] Cannot save trade: table not initialized');
+      return false;
+    }
+
+    try {
+      // 构建特征向量
+      const context: MarketContext = {
+        regime: params.regime,
+        rsi: params.rsi,
+        cvd: params.cvd,
+        bollingerPosition: params.bollingerPosition as any,
+        price: params.entryPrice,
+      };
+      const vector = this.buildFeatureVector(params.direction, context);
+
+      // 构建文本摘要
+      const textSummary = `${params.symbol} ${params.duration} ${params.direction} @ $${params.entryPrice.toLocaleString()} → $${params.exitPrice.toLocaleString()} | ${params.result} | Regime: ${params.regime} | Strategy: ${params.strategyId} | Session: ${params.session} | Source: ${params.source}`;
+
+      const record: VectorRecord = {
+        id: params.id,
+        vector,
+        timestamp: params.timestamp,
+        symbol: params.symbol,
+        duration: params.duration,
+        direction: params.direction,
+        signalType: params.signalType,
+        entryPrice: params.entryPrice,
+        exitPrice: params.exitPrice,
+        result: params.result,
+        regime: params.regime,
+        rsi: params.rsi ?? 50,
+        cvd: params.cvd,
+        bollingerPosition: params.bollingerPosition ?? 'middle',
+        aiApproved: params.aiApproved ? 1 : 0,
+        aiConfidence: params.aiConfidence,
+        aiReason: params.aiReason,
+        reviewSummary: '',
+        reviewLessons: '',
+        textSummary,
+        strategyId: params.strategyId,
+        session: params.session,
+        source: params.source,
+      };
+
+      await this.table.add([record]);
+      this.tradeCount++;
+
+      log.debug(`💾 Saved settled trade | ${params.id} | ${params.result} | Source: ${params.source}`);
+      return true;
+    } catch (error: any) {
+      log.error('Failed to save settled trade to LanceDB', { error: error?.message || error });
+      return false;
+    }
+  }
+
+  /**
    * 获取交易历史
    */
   async getTradeHistory(
@@ -1018,14 +2373,16 @@ ${result === 'LOSS' ? `- 这笔${direction}亏了，价格${priceDir}${Math.abs(
     tradeCount: number;
     decisionCount: number;
     reviewCount: number;
-    model: string;
+    decisionModel: string;
+    analysisModel: string;
   } {
     return {
       enabled: this.isEnabled,
       tradeCount: this.tradeCount,
       decisionCount: this.decisionCount,
       reviewCount: this.reviewCount,
-      model: this.modelName,
+      decisionModel: `${this.decisionProvider}/${this.decisionModel}`,
+      analysisModel: `${this.analysisProvider}/${this.analysisModel}`,
     };
   }
 
@@ -1034,6 +2391,156 @@ ${result === 'LOSS' ? `- 这笔${direction}亏了，价格${priceDir}${Math.abs(
    */
   isServiceEnabled(): boolean {
     return this.isEnabled;
+  }
+
+  /**
+   * 删除指定交易
+   */
+  async deleteTrade(id: string): Promise<boolean> {
+    if (!this.table) {
+      log.warn('[TradeDecisionService] Cannot delete trade: table not initialized');
+      return false;
+    }
+
+    try {
+      // LanceDB 使用 delete 方法根据条件删除
+      await this.table.delete(`id = '${id}'`);
+      this.tradeCount = Math.max(0, this.tradeCount - 1);
+      log.info(`🗑️ Deleted trade: ${id}`);
+      return true;
+    } catch (error: any) {
+      log.error('Failed to delete trade', { id, error: error?.message || error });
+      return false;
+    }
+  }
+
+  /**
+   * 删除所有已完成的交易，保留 PENDING 的
+   */
+  async clearCompletedTrades(): Promise<{ deleted: number; kept: number }> {
+    if (!this.table) {
+      log.warn('[TradeDecisionService] Cannot clear trades: table not initialized');
+      return { deleted: 0, kept: 0 };
+    }
+
+    try {
+      // 获取所有记录
+      const allRecords = await this.table.query().limit(5000).toArray() as VectorRecord[];
+      
+      // 分离 PENDING 和已完成的
+      const pendingRecords = allRecords.filter(r => r.result === 'PENDING' && r.id !== 'init');
+      const completedRecords = allRecords.filter(r => r.result !== 'PENDING' && r.id !== 'init');
+      
+      // 删除已完成的记录
+      for (const record of completedRecords) {
+        await this.table.delete(`id = '${record.id}'`);
+      }
+      
+      this.tradeCount = pendingRecords.length;
+      
+      log.info(`🗑️ Cleared ${completedRecords.length} completed trades, kept ${pendingRecords.length} pending`);
+      return { deleted: completedRecords.length, kept: pendingRecords.length };
+    } catch (error: any) {
+      log.error('Failed to clear completed trades', { error: error?.message || error });
+      throw error;
+    }
+  }
+
+  /**
+   * 按条件清空交易
+   * @param filters 过滤条件
+   */
+  async clearTradesByFilter(filters: {
+    source?: 'backtest' | 'realtime';
+    duration?: TradeDuration;
+  }): Promise<{ deleted: number; kept: number }> {
+    if (!this.table) {
+      log.warn('[TradeDecisionService] Cannot clear trades: table not initialized');
+      return { deleted: 0, kept: 0 };
+    }
+
+    try {
+      // 获取所有记录
+      const allRecords = await this.table.query().limit(5000).toArray() as VectorRecord[];
+      
+      // 根据过滤条件筛选要删除的记录
+      const toDelete = allRecords.filter(r => {
+        if (r.id === 'init') return false;
+        let match = true;
+        if (filters.source && r.source !== filters.source) match = false;
+        if (filters.duration && r.duration !== filters.duration) match = false;
+        return match;
+      });
+      
+      const toKeep = allRecords.filter(r => r.id !== 'init' && !toDelete.includes(r));
+      
+      // 删除匹配的记录
+      for (const record of toDelete) {
+        await this.table.delete(`id = '${record.id}'`);
+      }
+      
+      this.tradeCount = toKeep.length;
+      
+      log.info(`🗑️ Cleared ${toDelete.length} trades (source=${filters.source || 'any'}, duration=${filters.duration || 'any'}), kept ${toKeep.length}`);
+      return { deleted: toDelete.length, kept: toKeep.length };
+    } catch (error: any) {
+      log.error('Failed to clear trades by filter', { error: error?.message || error });
+      throw error;
+    }
+  }
+
+  /**
+   * 清空所有交易
+   */
+  async clearAllTrades(): Promise<number> {
+    if (!this.table || !this.db) {
+      log.warn('[TradeDecisionService] Cannot clear trades: table not initialized');
+      return 0;
+    }
+
+    try {
+      // 获取当前记录数
+      const count = await this.table.countRows();
+      
+      // 删除表并重新创建
+      await this.db.dropTable(this.TABLE_NAME);
+      
+      // 重新创建空表
+      const initialRecord: VectorRecord = {
+        id: 'init',
+        vector: new Array(8).fill(0),
+        timestamp: Date.now(),
+        symbol: 'BTCUSDT',
+        duration: '10m',
+        direction: 'CALL',
+        signalType: 'NEUTRAL',
+        entryPrice: 0,
+        exitPrice: 0,
+        result: 'PENDING',
+        regime: 'SIDEWAYS',
+        rsi: 50,
+        cvd: 0,
+        bollingerPosition: 'middle',
+        aiApproved: 0,
+        aiConfidence: 0,
+        aiReason: 'Initial record',
+        reviewSummary: '',
+        reviewLessons: '',
+        textSummary: 'Initial record for schema',
+        strategyId: '',
+        session: 'asia',
+        source: 'realtime',
+      };
+      
+      this.table = await this.db.createTable(this.TABLE_NAME, [initialRecord]);
+      this.tradeCount = 0;
+      
+      log.info(`🗑️ Cleared all ${count} trades from LanceDB`);
+      return count - 1; // 不计算 init 记录
+    } catch (error: any) {
+      log.error('Failed to clear all trades', { error: error?.message || error });
+      throw error;
+    }
   }
 
   /**

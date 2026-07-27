@@ -8,7 +8,7 @@
  * - 根据市场状态动态调整策略逻辑
  */
 
-import { RSI, BollingerBands, SMA, EMA, MACD, ATR } from 'technicalindicators';
+import { RSI, BollingerBands, SMA, EMA, MACD, ATR, Stochastic } from 'technicalindicators';
 import { config } from '../config/index.js';
 import { 
   RISK_PROFILES, 
@@ -86,6 +86,50 @@ export class IndicatorService {
   static calculateEMA(values: number[], period: number): number[] {
     if (values.length < period) return [];
     return EMA.calculate({ values, period });
+  }
+
+  /**
+   * 计算 Stochastic (%K, %D)
+   */
+  static calculateStochastic(
+    highs: number[],
+    lows: number[],
+    closes: number[],
+    period = 14,
+    signalPeriod = 3
+  ): { k: number[]; d: number[] } {
+    if (closes.length < period) return { k: [], d: [] };
+    const result = Stochastic.calculate({
+      high: highs,
+      low: lows,
+      close: closes,
+      period,
+      signalPeriod,
+    });
+    return {
+      k: result.map(r => r.k),
+      d: result.map(r => r.d),
+    };
+  }
+
+  /**
+   * 计算 Z-Score (价格偏离均值的标准差数)
+   * 用于均值回归策略
+   */
+  static calculateZScore(values: number[], period = 20): number[] {
+    if (values.length < period) return [];
+    const result: number[] = [];
+    for (let i = period - 1; i < values.length; i++) {
+      const slice = values.slice(i - period + 1, i + 1);
+      const mean = slice.reduce((a, b) => a + b, 0) / period;
+      const std = Math.sqrt(slice.reduce((a, b) => a + (b - mean) ** 2, 0) / period);
+      if (std === 0) {
+        result.push(0);
+      } else {
+        result.push((values[i] - mean) / std);
+      }
+    }
+    return result;
   }
 
   /**
@@ -305,18 +349,8 @@ export class IndicatorService {
     let signal: StrategySignalType = 'NEUTRAL';
     let confidence = 0;
 
-    // === 熔断状态: 禁止所有交易 ===
-    if (regime === MARKET_REGIMES.VOLATILE) {
-      return {
-        signal: 'NEUTRAL',
-        confidence: 0,
-        regime,
-        rsi: currentRSI,
-        bollingerPB: currentBB?.pb ?? null,
-        cvdTrend,
-        reasons: ['🚨 熔断状态 - 禁止开单'],
-      };
-    }
+    // v4.0: 移除熔断状态检查，熔断时按震荡处理
+    // if (regime === MARKET_REGIMES.VOLATILE) { ... }
 
     // === 牛市策略: 只做多 (Buy the Dip) ===
     if (regime === MARKET_REGIMES.BULLISH) {

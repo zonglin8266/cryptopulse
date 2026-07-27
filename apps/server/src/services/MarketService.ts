@@ -11,19 +11,27 @@
  */
 
 import * as ccxt from 'ccxt';
-import { WebsocketClient } from 'binance';
+import { WebsocketClient } from 'okx-api';
 import Denque from 'denque';
-import { SUPPORTED_TIMEFRAMES, BINANCE_TIMEFRAMES, TIMEFRAME_MS, type Timeframe } from '../config/index.js';
+import { SUPPORTED_TIMEFRAMES, OKX_TIMEFRAMES, TIMEFRAME_MS, OKX_INST_ID_MAP, type Timeframe } from '../config/index.js';
 import { log } from '../utils/logger.js';
 import { RedisService } from './RedisService.js';
 import { klineStorage } from './KlineStorageService.js';
-import type { Candle, AggTrade, KlineEvent, CVDBar } from '../types/index.js';
+import { klineSqliteService } from './KlineSqliteService.js';
+import { tickStorage } from './TickStorageService.js';
+import type { Candle, AggTrade, KlineEvent, CVDBar, OKXTrade, OKXCandle, OKXWSMessage } from '../types/index.js';
 
 // Redis 服务实例
 const redisService = RedisService.getInstance();
 
 // 缓冲区最大长度
-const BUFFER_MAX_LENGTH = 1000;
+// 重要: NEAR_LOW/NEAR_HIGH 因子需要 1440 根 K 线计算 24 小时高低点
+// 设置为 1500 给予充足余量
+const BUFFER_MAX_LENGTH = 1500;
+const SHADOW_FLOW_MAX_MINUTES = 10;
+const SHADOW_FLOW_MAX_IDS_PER_MINUTE = 20_000;
+const SHADOW_FLOW_VOLUME_TOLERANCE = 1e-9;
+const SHADOW_TRADE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 // CVD 状态接口
 interface CVDState {
@@ -32,16 +40,29 @@ interface CVDState {
   cumulativeCVD: number;    // 全局累计 CVD
 }
 
-export class MarketService {
-  // === ccxt 实例 (使用普通 REST API) ===
-  private exchange: ccxt.binance;
+interface ShadowMinuteFlow {
+  buy: number;
+  total: number;
+  count: number;
+  tradeIds: Set<string>;
+  overflowed: boolean;
+}
 
-  // === WebSocket (tiagosiebler/binance - 自动心跳 + 自动重连) ===
+export class MarketService {
+  // === ccxt 实例 (使用 OKX REST API) ===
+  private exchange: ccxt.okx;
+
+  // === WebSocket (okx-api - 自动心跳 + 自动重连) ===
   private wsClient: WebsocketClient | null = null;
   private isConnected = false;
 
   // === 多时间帧数据缓冲区 ===
   private priceBuffers: Map<Timeframe, Denque<Candle>> = new Map();
+  private finalizedPriceBuffers: Map<Timeframe, Denque<Candle>> = new Map();
+  private pendingConfirmedM1 = new Map<number, Candle>();
+
+  // Shadow flow is deduplicated by exchange trade ID and frozen only at a later barrier.
+  private flowByMinute: Map<number, ShadowMinuteFlow> = new Map();
   private cvdBuffers: Map<Timeframe, Denque<CVDBar>> = new Map();
   private currentKlines: Map<Timeframe, Candle> = new Map();
 
@@ -55,17 +76,18 @@ export class MarketService {
 
   // 构造函数 - 现在是 public，支持多实例
   constructor(symbol?: string) {
-    // 初始化 ccxt (使用普通 REST API，无需 API Key)
-    this.exchange = new ccxt.binance({
+    // 初始化 ccxt OKX (使用普通 REST API，无需 API Key)
+    this.exchange = new ccxt.okx({
       enableRateLimit: true,
       options: {
-        defaultType: 'future', // 使用 USD-M 合约市场
+        defaultType: 'swap', // 使用永续合约市场
       },
     });
 
     // 初始化所有时间帧的缓冲区
     for (const tf of SUPPORTED_TIMEFRAMES) {
       this.priceBuffers.set(tf, new Denque<Candle>());
+      this.finalizedPriceBuffers.set(tf, new Denque<Candle>());
       this.cvdBuffers.set(tf, new Denque<CVDBar>());
       this.cvdStates.set(tf, {
         periodTimestamp: 0,
@@ -93,23 +115,24 @@ export class MarketService {
   private backgroundLoadingStatus: Map<Timeframe, 'idle' | 'loading' | 'done'> = new Map();
   
   /**
-   * 并行加载所有时间帧的历史数据 (异步懒加载模式)
+   * 加载历史数据 - 只加载 1m，其他周期从 1m 聚合
    * 
    * 加载策略:
-   * 1. 第一阶段 (快速启动): 加载缓存 + 最新 1000 条数据
-   * 2. 第二阶段 (后台补充): 异步加载剩余历史数据
+   * 1. 优先从 SQLite 加载 1m 缓存
+   * 2. 补充最新 1000 条
+   * 3. 从 1m 聚合生成 5m/10m/15m/30m
+   * 4. 后台继续加载 6 个月的 1m 历史数据
    */
   async loadAllHistoricalData(symbol: string): Promise<void> {
     log.info('┌─────────────────────────────────────────');
-    log.info('│ Loading Historical Data (Lazy Loading Mode)');
+    log.info('│ Loading Historical Data (只加载 1m, 其他聚合)');
     log.info(`│ Symbol: ${symbol}`);
-    log.info(`│ Timeframes: ${SUPPORTED_TIMEFRAMES.join(', ')}`);
-    log.info('│ Phase 1: Quick start with cache + latest data');
-    log.info('│ Phase 2: Background loading for 3 months history');
+    log.info('│ Storage: 1m → SQLite (6个月), Tick → SQLite (3天)');
     log.info('└─────────────────────────────────────────');
 
     // 初始化存储服务
-    await klineStorage.init();
+    await klineSqliteService.init();
+    await tickStorage.init();
     
     // 初始化后台加载状态
     for (const tf of SUPPORTED_TIMEFRAMES) {
@@ -119,82 +142,85 @@ export class MarketService {
     const startTime = Date.now();
     const ccxtSymbol = this.toCcxtSymbol(symbol);
 
-    // ========== Phase 1: 快速启动 ==========
-    // 加载缓存 + 最新 1000 条数据
-    const quickLoadPromises = BINANCE_TIMEFRAMES.map(async (tf) => {
-      try {
-        // Step 1: 从文件加载现有数据
-        let existingKlines = await klineStorage.loadKlines(symbol, tf);
-        let allKlines: Candle[] = existingKlines || [];
-        const existingCount = allKlines.length;
-
-        // Step 2: 尝试加载最新数据
-        let latestCandles: Candle[] = [];
-        try {
-          const latestKlines = await this.exchange.fetchOHLCV(
-            ccxtSymbol,
-            tf,
-            undefined,
-            1000
-          );
-          
-          latestCandles = latestKlines.map((bar: ccxt.OHLCV) => ({
-            time: Math.floor((bar[0] as number) / 1000),
-            open: bar[1] as number,
-            high: bar[2] as number,
-            low: bar[3] as number,
-            close: bar[4] as number,
-            volume: bar[5] as number,
-          }));
-          
-          // 合并数据
-          allKlines = [...allKlines, ...latestCandles];
-          allKlines = this.deduplicateAndSort(allKlines);
-          
-          // 保存到文件 (包含新加载的数据)
-          await klineStorage.saveKlines(symbol, tf, allKlines);
-        } catch (apiError) {
-          // API 失败时，使用缓存数据继续
-          log.warn(`│ ⚠️ ${tf}: API failed, using cache only (${existingCount} bars)`, { error: apiError });
-        }
-
-        // Step 3: 存入 priceBuffer
-        const buffer = this.priceBuffers.get(tf)!;
-        buffer.clear();
-        allKlines.forEach(c => buffer.push(c));
-
-        // 如果有数据，视为成功
-        if (allKlines.length > 0) {
-          log.info(`│ ✅ ${tf}: ${allKlines.length} bars ready (缓存 ${existingCount} + 最新 ${latestCandles.length})`);
-          return { tf, count: allKlines.length, success: true };
-        } else {
-          log.error(`│ ❌ ${tf}: No data available`);
-          return { tf, count: 0, success: false };
-        }
-      } catch (error) {
-        log.error(`│ ❌ ${tf}: Failed to quick load`, { error });
-        return { tf, count: 0, success: false };
+    // ========== Step 1: 从 SQLite 加载 1m K线 ==========
+    let m1Klines: Candle[] = [];
+    
+    // 从 SQLite 加载
+    const cachedM1 = klineSqliteService.getKlines(symbol);
+    if (cachedM1.length > 0) {
+      m1Klines = cachedM1;
+      log.info(`│ ✅ 1m: Loaded ${m1Klines.length} bars from SQLite`);
+    } else {
+      // 如果 SQLite 没数据，尝试从旧 JSON 文件迁移
+      await klineStorage.init();
+      const jsonM1 = await klineStorage.loadKlines(symbol, '1m');
+      if (jsonM1 && jsonM1.length > 0) {
+        log.info(`│ 📦 Migrating ${jsonM1.length} bars from JSON to SQLite...`);
+        klineSqliteService.addKlines(symbol, jsonM1);
+        m1Klines = jsonM1;
+        log.info(`│ ✅ 1m: Migrated ${m1Klines.length} bars to SQLite`);
       }
-    });
-
-    const results = await Promise.all(quickLoadPromises);
-    const elapsed = Date.now() - startTime;
-
-    // 检查是否有足够的数据启动 (至少有缓存数据)
-    const failed = results.filter(r => !r.success);
-    if (failed.length > 0 && failed.length === BINANCE_TIMEFRAMES.length) {
-      throw new Error(`No data available for any timeframe: ${failed.map(f => f.tf).join(', ')}`);
+    }
+    
+    // 智能补齐: 检查最新数据时间，补充缺失的 K 线
+    try {
+      const newestInDb = m1Klines.length > 0 ? m1Klines[m1Klines.length - 1].time : 0;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const gapMinutes = Math.floor((nowSec - newestInDb) / 60);
+      
+      if (gapMinutes > 1) {
+        log.info(`│ 🔄 检测到数据缺口: ${gapMinutes} 分钟，开始补齐...`);
+        
+        // 补充缺失的数据 (从最新数据时间开始)
+        const gapKlines = await this.fillGap(ccxtSymbol, newestInDb, gapMinutes);
+        
+        if (gapKlines.length > 0) {
+          m1Klines = [...m1Klines, ...gapKlines];
+          m1Klines = this.deduplicateAndSort(m1Klines);
+          klineSqliteService.addKlines(symbol, gapKlines);
+          log.info(`│ ✅ 补齐完成: 新增 ${gapKlines.length} 条 K 线`);
+        }
+      } else {
+        // 没有缺口，只加载最新 100 条确保数据最新
+        const latestM1 = await this.exchange.fetchOHLCV(ccxtSymbol, '1m', undefined, 100);
+        const latestCandles = latestM1.map((bar: ccxt.OHLCV) => ({
+          time: Math.floor((bar[0] as number) / 1000),
+          open: bar[1] as number,
+          high: bar[2] as number,
+          low: bar[3] as number,
+          close: bar[4] as number,
+          volume: bar[5] as number,
+        }));
+        
+        m1Klines = [...m1Klines, ...latestCandles];
+        m1Klines = this.deduplicateAndSort(m1Klines);
+        klineSqliteService.addKlines(symbol, latestCandles);
+      }
+      
+      log.info(`│ ✅ 1m: Total ${m1Klines.length} bars`);
+    } catch (apiError) {
+      log.warn('│ ⚠️ 1m: API failed, using cache only', { error: apiError });
+    }
+    
+    // 存入 1m buffer - 只保留最近 BUFFER_MAX_LENGTH 条
+    const m1Buffer = this.priceBuffers.get('1m')!;
+    m1Buffer.clear();
+    // 只加载最近的数据到内存，旧数据保留在 SQLite
+    const recentM1 = m1Klines.slice(-BUFFER_MAX_LENGTH);
+    recentM1.forEach(c => m1Buffer.push(c));
+    log.info(`│ 💾 1m buffer: ${recentM1.length} bars (全量 ${m1Klines.length} 条存 SQLite)`);
+    
+    if (m1Klines.length === 0) {
+      throw new Error('No 1m data available');
     }
 
-    // 从 1m K线聚合生成 10m K线
-    this.aggregate10mFromM1();
+    // ========== Step 2: 从 1m 聚合生成其他周期 ==========
+    this.aggregateAllTimeframesFromM1();
     
-    // 保存 10m 数据到文件
-    const m10Buffer = this.priceBuffers.get('10m')!;
-    await klineStorage.saveKlines(symbol, '10m', m10Buffer.toArray());
+    const elapsed = Date.now() - startTime;
 
     log.info('┌─────────────────────────────────────────');
-    log.info('│ ✅ Phase 1 Complete - Service Ready!');
+    log.info('│ ✅ All Historical Data Loaded!');
     for (const tf of SUPPORTED_TIMEFRAMES) {
       const buffer = this.priceBuffers.get(tf)!;
       const lastCandle = buffer.peekBack();
@@ -204,48 +230,69 @@ export class MarketService {
         log.info(`│ ${tf}: ${buffer.length} bars (~${days} days)`);
       }
     }
-    log.info(`│ Quick Start Time: ${elapsed}ms`);
+    log.info(`│ Load Time: ${elapsed}ms`);
     log.info('└─────────────────────────────────────────');
     
-    // ========== Phase 2: 后台加载 ==========
-    // 异步加载剩余历史数据 (不阻塞服务启动)
+    // ========== Phase 2: 后台加载更多 1m 历史 (6个月) ==========
     this.startBackgroundLoading(symbol, ccxtSymbol);
   }
   
   /**
-   * 后台加载历史数据 (异步，不阻塞主流程)
+   * 后台加载历史数据 - 加载 6 个月 1m 数据 (异步，不阻塞主流程)
    */
   private async startBackgroundLoading(symbol: string, ccxtSymbol: string): Promise<void> {
-    log.info('┌─────────────────────────────────────────');
-    log.info('│ 🔄 Starting Background History Loading...');
-    log.info('└─────────────────────────────────────────');
-    
-    // 按优先级顺序加载: 30m -> 15m -> 5m -> 1m (大周期优先，数据量小)
-    const loadOrder: Timeframe[] = ['30m', '15m', '5m', '1m'];
-    
-    for (const tf of loadOrder) {
-      if (!BINANCE_TIMEFRAMES.includes(tf)) continue;
-      
-      try {
-        this.backgroundLoadingStatus.set(tf, 'loading');
-        await this.loadHistoricalForTimeframe(symbol, ccxtSymbol, tf);
-        this.backgroundLoadingStatus.set(tf, 'done');
-      } catch (error) {
-        log.error(`后台加载 ${tf} 失败`, { error });
-        this.backgroundLoadingStatus.set(tf, 'idle');
-      }
-      
-      // 每个时间周期加载完成后，重新聚合 10m
-      if (tf === '1m') {
-        this.aggregate10mFromM1();
-        const m10Buffer = this.priceBuffers.get('10m')!;
-        await klineStorage.saveKlines(symbol, '10m', m10Buffer.toArray());
-        log.info(`│ ✅ 10m: ${m10Buffer.length} bars aggregated from 1m`);
-      }
+    // 检查是否需要加载更多数据
+    const needsData = klineSqliteService.needsHistoricalData(symbol);
+    if (!needsData.needed) {
+      log.info('┌─────────────────────────────────────────');
+      log.info(`│ ✅ ${symbol}: 已有 6 个月数据，无需后台加载`);
+      log.info('└─────────────────────────────────────────');
+      return;
     }
     
     log.info('┌─────────────────────────────────────────');
-    log.info('│ ✅ Phase 2 Complete - All History Loaded!');
+    log.info(`│ 🔄 Background: Loading ${needsData.missingBars.toLocaleString()} more 1m bars...`);
+    log.info('└─────────────────────────────────────────');
+    
+    try {
+      this.backgroundLoadingStatus.set('1m', 'loading');
+      
+      // 分页加载历史数据
+      const newKlines = await this.fetchHistoricalKlinesPaginated(
+        ccxtSymbol,
+        '1m',
+        needsData.missingBars,
+        needsData.startTime ? needsData.startTime * 1000 : undefined
+      );
+      
+      if (newKlines.length > 0) {
+        // 写入 SQLite
+        const inserted = klineSqliteService.addKlines(symbol, newKlines);
+        log.info(`│ 💾 Inserted ${inserted.toLocaleString()} bars to SQLite`);
+        
+        // 更新内存 buffer（只保留最近 BUFFER_MAX_LENGTH 条）
+        const m1Buffer = this.priceBuffers.get('1m')!;
+        const existingKlines = m1Buffer.toArray();
+        let allKlines = [...newKlines, ...existingKlines];
+        allKlines = this.deduplicateAndSort(allKlines);
+        const recent = allKlines.slice(-BUFFER_MAX_LENGTH);
+        
+        m1Buffer.clear();
+        recent.forEach(c => m1Buffer.push(c));
+        
+        // 重新聚合所有周期（基于内存中的最近数据）
+        this.aggregateAllTimeframesFromM1();
+      }
+      
+      this.backgroundLoadingStatus.set('1m', 'done');
+      
+    } catch (error) {
+      log.error('后台加载 1m 失败', { error });
+      this.backgroundLoadingStatus.set('1m', 'idle');
+    }
+    
+    log.info('┌─────────────────────────────────────────');
+    log.info('│ ✅ Background Loading Complete!');
     for (const tf of SUPPORTED_TIMEFRAMES) {
       const buffer = this.priceBuffers.get(tf)!;
       const firstCandle = buffer.peekFront();
@@ -302,9 +349,10 @@ export class MarketService {
     let allKlines = [...newKlines, ...existingKlines];
     allKlines = this.deduplicateAndSort(allKlines);
     
-    // 更新 buffer
+    // 更新 buffer（只保留最近 BUFFER_MAX_LENGTH 条）
+    const recent = allKlines.slice(-BUFFER_MAX_LENGTH);
     buffer.clear();
-    allKlines.forEach(c => buffer.push(c));
+    recent.forEach(c => buffer.push(c));
     
     // 保存到文件
     await klineStorage.saveKlines(symbol, tf, allKlines);
@@ -324,7 +372,7 @@ export class MarketService {
   }
   
   /**
-   * 分页加载历史 K 线数据 (Binance 单次最多 1500 条)
+   * 分页加载历史 K 线数据 (OKX 单次最多 100 条)
    */
   private async fetchHistoricalKlinesPaginated(
     ccxtSymbol: string,
@@ -333,7 +381,7 @@ export class MarketService {
     endTime?: number
   ): Promise<Candle[]> {
     const allCandles: Candle[] = [];
-    const maxLimit = klineStorage.getBinanceMaxLimit();
+    const maxLimit = 100; // OKX API 限制
     let remaining = targetBars;
     let currentEndTime = endTime;
     
@@ -434,6 +482,80 @@ export class MarketService {
   }
   
   /**
+   * 补齐数据缺口
+   * @param ccxtSymbol ccxt 格式的交易对
+   * @param lastTime 最后一条数据的时间戳 (秒)
+   * @param gapMinutes 缺口分钟数
+   */
+  private async fillGap(ccxtSymbol: string, lastTime: number, gapMinutes: number): Promise<Candle[]> {
+    const allCandles: Candle[] = [];
+    const maxLimit = 100; // OKX API 限制
+    
+    // 从 lastTime + 1分钟 开始加载
+    let since = (lastTime + 60) * 1000; // 转换为毫秒
+    let remaining = gapMinutes;
+    let totalFetched = 0;
+    
+    while (remaining > 0) {
+      const limit = Math.min(remaining, maxLimit);
+      
+      try {
+        const ohlcv = await this.exchange.fetchOHLCV(
+          ccxtSymbol,
+          '1m',
+          since,
+          limit
+        );
+        
+        if (ohlcv.length === 0) {
+          log.info(`│ 📊 已获取所有可用数据`);
+          break;
+        }
+        
+        const candles: Candle[] = ohlcv.map((bar: ccxt.OHLCV) => ({
+          time: Math.floor((bar[0] as number) / 1000),
+          open: bar[1] as number,
+          high: bar[2] as number,
+          low: bar[3] as number,
+          close: bar[4] as number,
+          volume: bar[5] as number,
+        }));
+        
+        allCandles.push(...candles);
+        totalFetched += candles.length;
+        
+        // 更新下次请求的起始时间
+        const lastCandle = candles[candles.length - 1];
+        since = (lastCandle.time + 60) * 1000; // 下一分钟
+        remaining -= candles.length;
+        
+        // 进度日志 (每 500 条输出一次)
+        if (totalFetched % 500 === 0 || remaining <= 0) {
+          log.info(`│ 📊 补齐进度: ${totalFetched}/${gapMinutes} (${Math.round(totalFetched/gapMinutes*100)}%)`);
+        }
+        
+        // 防止请求过快
+        await this.sleep(100);
+      } catch (error: any) {
+        log.error(`补齐数据失败`, { error: error.message });
+        break;
+      }
+    }
+    
+    return allCandles;
+  }
+
+  /**
+   * 从 API 补缺数据缺口 (公开方法，供 API 调用)
+   * @param ccxtSymbol ccxt 格式的交易对
+   * @param lastTime 最后一条数据的时间戳 (秒)
+   * @param gapMinutes 缺口分钟数
+   */
+  async fillGapFromApi(ccxtSymbol: string, lastTime: number, gapMinutes: number): Promise<Candle[]> {
+    return this.fillGap(ccxtSymbol, lastTime, gapMinutes);
+  }
+
+  /**
    * 去重并按时间排序
    */
   private deduplicateAndSort(klines: Candle[]): Candle[] {
@@ -452,7 +574,76 @@ export class MarketService {
   }
 
   /**
-   * 从 1m K线聚合生成 10m K线
+   * 从 1m K线聚合生成所有其他周期 (5m/10m/15m/30m)
+   */
+  private aggregateAllTimeframesFromM1(): void {
+    const m1Buffer = this.priceBuffers.get('1m')!;
+    const m1Candles = m1Buffer.toArray();
+    
+    if (m1Candles.length < 5) {
+      log.warn('│ ⚠️ Not enough 1m data to aggregate');
+      return;
+    }
+    
+    // 聚合配置: 周期 -> 分钟数
+    const aggregateConfigs: { tf: Timeframe; minutes: number }[] = [
+      { tf: '3m', minutes: 3 },
+      { tf: '5m', minutes: 5 },
+      { tf: '10m', minutes: 10 },
+      { tf: '15m', minutes: 15 },
+      { tf: '30m', minutes: 30 },
+      { tf: '1h', minutes: 60 },
+      { tf: '4h', minutes: 240 },
+    ];
+    
+    for (const { tf, minutes } of aggregateConfigs) {
+      const buffer = this.priceBuffers.get(tf)!;
+      buffer.clear();
+      
+      const periodSeconds = minutes * 60;
+      let currentCandle: Candle | null = null;
+      let currentPeriodStart = 0;
+      
+      for (const m1 of m1Candles) {
+        const periodStart = Math.floor(m1.time / periodSeconds) * periodSeconds;
+        
+        if (currentCandle === null || periodStart !== currentPeriodStart) {
+          if (currentCandle !== null) {
+            buffer.push(currentCandle);
+          }
+          currentPeriodStart = periodStart;
+          currentCandle = {
+            time: periodStart,
+            open: m1.open,
+            high: m1.high,
+            low: m1.low,
+            close: m1.close,
+            volume: m1.volume,
+          };
+        } else {
+          currentCandle.high = Math.max(currentCandle.high, m1.high);
+          currentCandle.low = Math.min(currentCandle.low, m1.low);
+          currentCandle.close = m1.close;
+          currentCandle.volume += m1.volume;
+        }
+      }
+      
+      if (currentCandle !== null) {
+        buffer.push(currentCandle);
+      }
+      
+      // 设置当前 K线
+      const lastCandle = buffer.peekBack();
+      if (lastCandle) {
+        this.currentKlines.set(tf, lastCandle);
+      }
+      
+      log.info(`│ ✅ ${tf}: ${buffer.length} bars aggregated from 1m`);
+    }
+  }
+
+  /**
+   * 从 1m K线聚合生成 10m K线 (保留兼容)
    * 每 10 根 1m K线合并为 1 根 10m K线
    */
   private aggregate10mFromM1(): void {
@@ -546,87 +737,83 @@ export class MarketService {
 
   /**
    * 连接 WebSocket 实时数据流
-   * 使用 tiagosiebler/binance WebsocketClient
-   * 同时订阅 aggTrade 和多个 kline 流
+   * 使用 okx-api WebsocketClient
+   * 同时订阅 trades 和多个 candle 流
    */
   connectWebSocket(symbol: string): void {
     // 先关闭现有连接
     this.cleanupWebSocket();
     
     this.currentSymbol = symbol;
-    const lowerSymbol = symbol.toLowerCase();
+    const instId = OKX_INST_ID_MAP[symbol] || `${symbol.replace('USDT', '')}-USDT-SWAP`;
 
     log.info('┌─────────────────────────────────────────');
-    log.info('│ Connecting WebSocket Stream (tiagosiebler/binance)');
-    log.info(`│ Symbol: ${symbol}`);
-    log.info(`│ Binance Streams: @aggTrade, ${BINANCE_TIMEFRAMES.map(tf => `@kline_${tf}`).join(', ')}`);
+    log.info('│ Connecting WebSocket Stream (okx-api)');
+    log.info(`│ Symbol: ${symbol} -> instId: ${instId}`);
+    log.info(`│ OKX Streams: trades, ${OKX_TIMEFRAMES.map(tf => `candle${tf}`).join(', ')}`);
     log.info('│ Aggregated: 10m (from 1m)');
     log.info('└─────────────────────────────────────────');
 
     // 重置所有 CVD 状态
     this.resetAllCVD();
 
-    // 创建 WebSocket 客户端 - 自动心跳和重连
-    this.wsClient = new WebsocketClient({
-      beautify: false,  // 不美化数据，保持原始格式
-    });
+    // 创建 OKX WebSocket 客户端
+    this.wsClient = new WebsocketClient();
 
-    // 提高事件监听器上限，避免警告
+    // 提高事件监听器上限
     (this.wsClient as any).setMaxListeners?.(50);
     
     // 设置事件监听
     this.wsClient.on('open', (data) => {
-      log.info(`🟢 WebSocket opened: ${data.wsKey}`);
+      log.info(`🟢 WebSocket opened: ${JSON.stringify(data)}`);
       this.isConnected = true;
     });
 
-    // 使用 message 事件 (原始数据)，因为 beautify: false 时 formattedMessage 不会触发
-    this.wsClient.on('message', (data: any) => {
-      // 每 1000 条消息输出一次调试日志
+    // OKX 使用 update 事件接收数据
+    this.wsClient.on('update', (data: OKXWSMessage) => {
       this.messageCount++;
       if (this.messageCount % 1000 === 0) {
         log.info(`📡 WS Messages received: ${this.messageCount}`);
       }
-      this.handleWsData(data);
+      this.handleOKXData(data);
     });
 
-    // @ts-ignore - binance library type issue
     this.wsClient.on('error', (data: any) => {
-      log.error('WebSocket error', { wsKey: data.wsKey, error: data.error?.message });
+      log.error('WebSocket error', { error: data?.message || data });
     });
 
-    this.wsClient.on('reconnecting', (data) => {
-      log.warn(`WebSocket reconnecting: ${data.wsKey}`);
+    this.wsClient.on('reconnecting', () => {
+      log.warn('WebSocket reconnecting...');
       this.isConnected = false;
     });
 
-    this.wsClient.on('reconnected', (data) => {
-      log.info(`🟢 WebSocket reconnected: ${data.wsKey}`);
+    this.wsClient.on('reconnected', () => {
+      log.info('🟢 WebSocket reconnected');
       this.isConnected = true;
     });
 
-    this.wsClient.on('close', (data) => {
-      log.warn(`WebSocket closed: ${data.wsKey}`);
+    this.wsClient.on('close', () => {
+      log.warn('WebSocket closed');
       this.isConnected = false;
     });
 
-    // 订阅 USD-M Futures 流
-    // aggTrade 流
-    this.wsClient.subscribeAggregateTrades(symbol, 'usdm');
+    // 订阅 OKX 公共频道
+    // Trades 流
+    this.wsClient.subscribe({ channel: 'trades', instId });
     
-    // kline 流 - 只订阅 Binance 原生支持的周期
-    for (const tf of BINANCE_TIMEFRAMES) {
-      // Binance 原生周期 (1m, 5m, 15m, 30m) 都是有效的 KlineInterval
-      this.wsClient.subscribeKlines(symbol, tf as '1m' | '5m' | '15m' | '30m', 'usdm');
+    // Candle 流 - 订阅 OKX 原生支持的周期
+    for (const tf of OKX_TIMEFRAMES) {
+      // OKX candle 频道格式: candle1m, candle5m, candle15m, candle30m
+      this.wsClient.subscribe({ channel: `candle${tf}`, instId });
     }
 
     this.isConnected = true;
 
     log.info('┌─────────────────────────────────────────');
     log.info('│ 🟢 WebSocket Subscriptions Initiated!');
-    log.info(`│ Subscribed: ${symbol}@aggTrade (usdm)`);
-    for (const tf of BINANCE_TIMEFRAMES) {
-      log.info(`│ Subscribed: ${symbol}@kline_${tf} (usdm)`);
+    log.info(`│ Subscribed: ${instId} trades`);
+    for (const tf of OKX_TIMEFRAMES) {
+      log.info(`│ Subscribed: ${instId} candle${tf}`);
     }
     log.info('│ Aggregated: 10m (from 1m in realtime)');
     log.info('│ Auto-reconnect: ✅ Enabled');
@@ -652,45 +839,64 @@ export class MarketService {
   }
 
   /**
-   * 处理 WebSocket 数据
-   * 重要: 验证消息的 symbol 是否匹配当前实例
+   * 处理 OKX WebSocket 数据
    */
-  private handleWsData(data: any): void {
+  private handleOKXData(data: OKXWSMessage): void {
     try {
-      // 检查消息中的 symbol 是否匹配当前实例
-      const messageSymbol = data.s?.toUpperCase();
-      if (messageSymbol && messageSymbol !== this.currentSymbol) {
-        // 不是当前实例的 symbol，忽略
+      if (!data.arg || !data.data || !Array.isArray(data.data)) {
         return;
       }
       
-      if (data.e === 'aggTrade') {
-        this.handleAggTrade(data as AggTrade);
-      } else if (data.e === 'kline') {
-        this.handleKline(data as KlineEvent);
+      const channel = data.arg.channel;
+      const instId = data.arg.instId;
+      
+      // 检查 instId 是否匹配当前 symbol
+      const expectedInstId = OKX_INST_ID_MAP[this.currentSymbol];
+      if (expectedInstId && instId !== expectedInstId) {
+        return;
+      }
+      
+      if (channel === 'trades') {
+        // 处理每一笔交易
+        for (const trade of data.data as OKXTrade[]) {
+          this.handleOKXTrade(trade);
+        }
+      } else if (channel.startsWith('candle')) {
+        // 提取时间周期: candle1m -> 1m
+        const tf = channel.replace('candle', '') as Timeframe;
+        for (const candle of data.data as OKXCandle[]) {
+          this.handleOKXCandle(candle, tf, instId);
+        }
       }
     } catch (error) {
-      log.error('Failed to process WebSocket data', { error });
+      log.error('Failed to process OKX WebSocket data', { error });
     }
   }
 
-  // ============================================================
-  // CVD 核心算法 - 多周期独立累加
-  // ============================================================
-
   /**
-   * 处理 aggTrade 消息 - 多周期 CVD 计算
-   * 
-   * CVD 公式: volume * (isBuyerMaker ? -1 : 1)
-   * 
-   * 关键: 同时维护多个独立的 CVD 累加器 (1m, 5m, 15m, 30m)
+   * 处理 OKX Trade 数据
    */
-  private handleAggTrade(trade: AggTrade): void {
-    const volume = parseFloat(trade.q);
-    const tradeTimeMs = trade.T;
+  private handleOKXTrade(trade: OKXTrade): void {
+    const price = parseFloat(trade.px);
+    const volume = parseFloat(trade.sz);
+    const tradeTimeMs = parseInt(trade.ts);
 
-    // CVD Delta: isBuyerMaker ? -volume : +volume
-    const delta = trade.m ? -volume : volume;
+    // 存储 Tick 数据到 SQLite (3天保留)
+    tickStorage.addTick({
+      symbol: this.currentSymbol,
+      timestamp: tradeTimeMs,
+      price,
+      volume,
+      isBuyerMaker: trade.side === 'sell', // OKX side='sell' 表示卖方主动 = Binance m=true
+    });
+
+    // ⭐ 实时更新当前 K 线的收盘价 (OKX candle 不是每秒推送)
+    this.updateCurrentKlineFromTrade(price, volume, tradeTimeMs);
+
+    // CVD Delta: sell = -volume (taker 卖), buy = +volume (taker 买)
+    const delta = trade.side === 'sell' ? -volume : volume;
+
+    this.accumulateShadowTradeFlow(trade);
 
     // 更新每个时间帧的 CVD
     for (const tf of SUPPORTED_TIMEFRAMES) {
@@ -713,6 +919,220 @@ export class MarketService {
       log.debug(`CVD Update | ${cvdSummary} | Trades: ${this.tradeCount}`);
     }
   }
+
+  /**
+   * 处理 OKX Candle 数据
+   * OKX candle 格式: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
+   */
+  private handleOKXCandle(candle: OKXCandle, tf: Timeframe, instId: string): void {
+    // 检查是否是 OKX 原生支持的时间帧
+    if (!OKX_TIMEFRAMES.includes(tf)) {
+      return;
+    }
+
+    const [ts, o, h, l, c, vol, , , confirm] = candle;
+    const isClosed = confirm === '1';
+
+    const candleData: Candle = {
+      time: Math.floor(parseInt(ts) / 1000), // OKX ts 是毫秒
+      open: parseFloat(o),
+      high: parseFloat(h),
+      low: parseFloat(l),
+      close: parseFloat(c),
+      volume: parseFloat(vol),
+    };
+    // v3 流因子: 1m K线携带本分钟的 taker 聚合 (来自 trades 频道)
+    if (tf === '1m') {
+      const flowAcc = this.flowByMinute.get(candleData.time);
+      if (flowAcc || isClosed) {
+        candleData.takerBuy = flowAcc?.buy ?? 0;
+        candleData.tradeCount = flowAcc?.count ?? 0;
+      }
+    }
+
+    // 更新当前 K 线
+    this.currentKlines.set(tf, candleData);
+
+    // 如果是 1m K线，同时更新 10m K线
+    if (tf === '1m') {
+      this.update10mFromM1(candleData, isClosed);
+    }
+
+    // 更新 priceBuffer
+    const buffer = this.priceBuffers.get(tf)!;
+    const lastCandle = buffer.peekBack();
+    if (lastCandle && lastCandle.time === candleData.time) {
+      buffer.pop();
+    }
+    buffer.push(candleData);
+
+    // 保持缓冲区长度限制
+    if (buffer.length > BUFFER_MAX_LENGTH) {
+      buffer.shift();
+    }
+
+    if (tf === '1m' && isClosed) this.handleConfirmedM1ForShadow(candleData);
+
+    // K 线完结时输出日志并保存到 SQLite
+    if (isClosed) {
+      // 1m K线完结时保存到 SQLite
+      if (tf === '1m') {
+        klineSqliteService.addKline(this.currentSymbol, candleData);
+      }
+      
+      log.debug(
+        `🕯️ Kline [${tf}] Closed | ` +
+        `Time: ${new Date(candleData.time * 1000).toLocaleTimeString()} | ` +
+        `O: ${candleData.open} H: ${candleData.high} L: ${candleData.low} C: ${candleData.close} | ` +
+        `Vol: ${candleData.volume.toFixed(2)}`
+      );
+    }
+  }
+
+  private handleConfirmedM1ForShadow(candle: Candle): void {
+    for (const [time, pending] of this.pendingConfirmedM1) {
+      if (time >= candle.time) continue;
+      const flow = this.flowByMinute.get(time);
+      if (this.validPositiveFlow(pending.volume, flow)) {
+        this.appendFinalizedM1({
+          ...pending,
+          takerBuy: flow.buy,
+          tradeCount: flow.count,
+        });
+        this.pendingConfirmedM1.delete(time);
+        this.flowByMinute.delete(time);
+      }
+    }
+
+    if (
+      this.pendingConfirmedM1.has(candle.time)
+      || this.hasFinalizedM1(candle.time)
+    ) return;
+    const flow = this.flowByMinute.get(candle.time);
+    if (candle.volume === 0) {
+      const noFlow = flow === undefined
+        || (
+          flow.buy === 0
+          && flow.total === 0
+          && flow.count === 0
+          && flow.tradeIds.size === 0
+          && !flow.overflowed
+        );
+      if (noFlow) {
+        this.appendFinalizedM1({
+          ...candle,
+          takerBuy: 0,
+          tradeCount: 0,
+        });
+        this.flowByMinute.delete(candle.time);
+      }
+      return;
+    }
+    if (!Number.isFinite(candle.volume) || candle.volume < 0) return;
+    if (!this.pendingConfirmedM1.has(candle.time)) {
+      this.pendingConfirmedM1.set(candle.time, {
+        time: candle.time,
+        open: candle.open,
+        high: candle.high,
+        low: candle.low,
+        close: candle.close,
+        volume: candle.volume,
+      });
+      while (this.pendingConfirmedM1.size > SHADOW_FLOW_MAX_MINUTES) {
+        const oldest = this.pendingConfirmedM1.keys().next().value as number;
+        this.pendingConfirmedM1.delete(oldest);
+        this.flowByMinute.delete(oldest);
+      }
+    }
+  }
+
+  private accumulateShadowTradeFlow(trade: OKXTrade): void {
+    const size = Number(trade.sz);
+    const timestampMs = Number(trade.ts);
+    if (
+      typeof trade.tradeId !== 'string'
+      || !SHADOW_TRADE_ID.test(trade.tradeId)
+      || !Number.isFinite(size)
+      || size < 0
+      || !Number.isInteger(timestampMs)
+      || timestampMs <= 0
+      || (trade.side !== 'buy' && trade.side !== 'sell')
+    ) return;
+
+    const minuteSec = Math.floor(timestampMs / 60_000) * 60;
+    if (this.hasFinalizedM1(minuteSec)) return;
+    const flow = this.flowByMinute.get(minuteSec) ?? {
+      buy: 0,
+      total: 0,
+      count: 0,
+      tradeIds: new Set<string>(),
+      overflowed: false,
+    };
+    if (flow.tradeIds.has(trade.tradeId)) return;
+    if (flow.tradeIds.size >= SHADOW_FLOW_MAX_IDS_PER_MINUTE) {
+      flow.overflowed = true;
+      this.flowByMinute.set(minuteSec, flow);
+      return;
+    }
+    flow.tradeIds.add(trade.tradeId);
+    flow.total += size;
+    if (trade.side === 'buy') flow.buy += size;
+    flow.count += 1;
+    this.flowByMinute.set(minuteSec, flow);
+    while (this.flowByMinute.size > SHADOW_FLOW_MAX_MINUTES) {
+      const oldest = this.flowByMinute.keys().next().value as number;
+      this.flowByMinute.delete(oldest);
+      this.pendingConfirmedM1.delete(oldest);
+    }
+  }
+
+  private validPositiveFlow(
+    volume: number,
+    flow: ShadowMinuteFlow | undefined,
+  ): flow is ShadowMinuteFlow {
+    // OKX volume and trade-size sums must agree within 1e-9 absolute/relative.
+    const tolerance = Math.max(
+      SHADOW_FLOW_VOLUME_TOLERANCE,
+      Math.abs(volume) * SHADOW_FLOW_VOLUME_TOLERANCE,
+    );
+    return volume > 0
+      && flow !== undefined
+      && !flow.overflowed
+      && Number.isFinite(flow.buy)
+      && Number.isFinite(flow.total)
+      && flow.buy >= 0
+      && flow.total >= 0
+      && flow.buy <= flow.total
+      && Number.isInteger(flow.count)
+      && flow.count > 0
+      && flow.count === flow.tradeIds.size
+      && [...flow.tradeIds].every((tradeId) => SHADOW_TRADE_ID.test(tradeId))
+      && Math.abs(flow.total - volume) <= tolerance;
+  }
+
+  private hasFinalizedM1(time: number): boolean {
+    return this.finalizedPriceBuffers.get('1m')!
+      .toArray().some((item) => item.time === time);
+  }
+
+  private appendFinalizedM1(candle: Candle): void {
+    const finalized = this.finalizedPriceBuffers.get('1m')!;
+    if (this.hasFinalizedM1(candle.time)) return;
+    finalized.push({ ...candle });
+    if (finalized.length > BUFFER_MAX_LENGTH) finalized.shift();
+  }
+
+  /**
+   * 处理 WebSocket 数据 (保留用于兼容旧代码)
+   */
+  private handleWsData(data: any): void {
+    // 旧的 Binance 格式处理，现在已不使用
+    log.warn('handleWsData called but should use handleOKXData for OKX');
+  }
+
+  // ============================================================
+  // CVD 核心算法 - 多周期独立累加
+  // ============================================================
 
   /**
    * 更新指定时间帧的 CVD
@@ -764,11 +1184,47 @@ export class MarketService {
       `Cumulative: ${state.cumulativeCVD >= 0 ? '+' : ''}${state.cumulativeCVD.toFixed(4)}`
     );
 
-    // 保存 CVD 到 Redis
+    // 保存 CVD 到 SQLite (主存储)
+    klineSqliteService.addCVD(this.currentSymbol, tf, cvdBar);
+
+    // 保存 CVD 到 Redis (缓存，可选)
     this.saveCVDToRedis(tf);
 
     // 重置当前周期 CVD
     state.currentPeriodCVD = 0;
+  }
+
+  /**
+   * 从实时成交更新当前 K 线的收盘价
+   * OKX candle 频道不是每秒推送，所以用 trades 流实时更新
+   */
+  private updateCurrentKlineFromTrade(price: number, volume: number, tradeTimeMs: number): void {
+    // 更新所有时间周期的当前 K 线
+    for (const tf of SUPPORTED_TIMEFRAMES) {
+      const currentKline = this.currentKlines.get(tf);
+      if (!currentKline) continue;
+      
+      // 检查该交易是否属于当前 K 线周期
+      const tfMs = TIMEFRAME_MS[tf];
+      const tradePeriod = Math.floor(tradeTimeMs / tfMs) * (tfMs / 1000);
+      
+      if (currentKline.time === tradePeriod) {
+        // 更新当前 K 线
+        currentKline.close = price;
+        currentKline.high = Math.max(currentKline.high, price);
+        currentKline.low = Math.min(currentKline.low, price);
+        // 注意: 我们不在这里累加 volume，因为 OKX candle 会推送完整的 volume
+        
+        // 同步更新 buffer 中最后一根 K 线
+        const buffer = this.priceBuffers.get(tf)!;
+        const lastInBuffer = buffer.peekBack();
+        if (lastInBuffer && lastInBuffer.time === tradePeriod) {
+          lastInBuffer.close = price;
+          lastInBuffer.high = Math.max(lastInBuffer.high, price);
+          lastInBuffer.low = Math.min(lastInBuffer.low, price);
+        }
+      }
+    }
   }
 
   /**
@@ -784,16 +1240,31 @@ export class MarketService {
   }
 
   /**
-   * 从 Redis 加载 CVD 数据
+   * 从 SQLite 加载 CVD 数据 (优先使用 SQLite，回退到 Redis)
    */
-  private async loadCVDFromRedis(symbol: string): Promise<void> {
+  private async loadCVDFromStorage(symbol: string): Promise<void> {
     log.info('┌─────────────────────────────────────────');
-    log.info('│ Loading CVD from Redis Cache...');
+    log.info('│ Loading CVD from SQLite / Redis...');
 
     for (const tf of SUPPORTED_TIMEFRAMES) {
       try {
-        const cvdBars = await redisService.loadCVD(symbol, tf);
-        if (cvdBars && cvdBars.length > 0) {
+        // 优先从 SQLite 加载
+        let cvdBars = klineSqliteService.getCVD(symbol, tf, BUFFER_MAX_LENGTH);
+        let source = 'SQLite';
+
+        // 如果 SQLite 没有数据，尝试从 Redis 加载
+        if (cvdBars.length === 0) {
+          const redisBars = await redisService.loadCVD(symbol, tf);
+          if (redisBars && redisBars.length > 0) {
+            cvdBars = redisBars;
+            source = 'Redis';
+            // 迁移 Redis 数据到 SQLite
+            klineSqliteService.addCVDs(symbol, tf, cvdBars);
+            log.info(`│ 📦 ${tf}: Migrated ${cvdBars.length} CVD bars from Redis to SQLite`);
+          }
+        }
+
+        if (cvdBars.length > 0) {
           const buffer = this.cvdBuffers.get(tf)!;
           buffer.clear();
           cvdBars.forEach(bar => buffer.push(bar));
@@ -804,69 +1275,23 @@ export class MarketService {
           state.cumulativeCVD = lastBar.cumulative;
           state.periodTimestamp = lastBar.time;
           
-          log.info(`│ ✅ ${tf}: ${cvdBars.length} CVD bars loaded (cumulative: ${lastBar.cumulative.toFixed(2)})`);
+          log.info(`│ ✅ ${tf}: ${cvdBars.length} CVD bars loaded from ${source} (cumulative: ${lastBar.cumulative.toFixed(2)})`);
         } else {
-          log.info(`│ ⚠️ ${tf}: No CVD cache found`);
+          log.info(`│ ⚠️ ${tf}: No CVD data found`);
         }
       } catch (error) {
-        log.warn(`│ ❌ ${tf}: Failed to load CVD from Redis`);
+        log.warn(`│ ❌ ${tf}: Failed to load CVD`, { error });
       }
     }
     log.info('└─────────────────────────────────────────');
   }
 
   /**
-   * 处理 kline 消息 - 根据 interval 更新对应的 Buffer
-   * 同时实时更新 10m K线 (从 1m 聚合)
+   * 从 Redis 加载 CVD 数据 (已废弃，使用 loadCVDFromStorage)
+   * @deprecated
    */
-  private handleKline(klineEvent: KlineEvent): void {
-    const k = klineEvent.k;
-    const tf = k.i as Timeframe;
-
-    // 检查是否是 Binance 原生支持的时间帧
-    if (!BINANCE_TIMEFRAMES.includes(tf)) {
-      return;
-    }
-
-    const candle: Candle = {
-      time: Math.floor(k.t / 1000),
-      open: parseFloat(k.o),
-      high: parseFloat(k.h),
-      low: parseFloat(k.l),
-      close: parseFloat(k.c),
-      volume: parseFloat(k.v),
-    };
-
-    // 更新当前 K 线
-    this.currentKlines.set(tf, candle);
-
-    // 如果是 1m K线，同时更新 10m K线
-    if (tf === '1m') {
-      this.update10mFromM1(candle, k.x);
-    }
-
-    // 更新 priceBuffer
-    const buffer = this.priceBuffers.get(tf)!;
-    const lastCandle = buffer.peekBack();
-    if (lastCandle && lastCandle.time === candle.time) {
-      buffer.pop();
-    }
-    buffer.push(candle);
-
-    // 保持缓冲区长度限制
-    if (buffer.length > BUFFER_MAX_LENGTH) {
-      buffer.shift();
-    }
-
-    // K 线完结时输出日志 (使用 debug 减少频率)
-    if (k.x) {
-      log.debug(
-        `🕯️ Kline [${tf}] Closed | ` +
-        `Time: ${new Date(candle.time * 1000).toLocaleTimeString()} | ` +
-        `O: ${candle.open} H: ${candle.high} L: ${candle.low} C: ${candle.close} | ` +
-        `Vol: ${candle.volume.toFixed(2)}`
-      );
-    }
+  private async loadCVDFromRedis(symbol: string): Promise<void> {
+    return this.loadCVDFromStorage(symbol);
   }
 
   /**
@@ -952,11 +1377,11 @@ export class MarketService {
       // Step 1: 并行加载所有时间帧的历史数据
       await this.loadAllHistoricalData(symbol);
 
-      // Step 1.5: 从 Redis 加载缓存的 CVD 数据
-      await this.loadCVDFromRedis(symbol);
-
-      // Step 2: 连接 WebSocket
+      // Step 2: 连接 WebSocket (会重置 CVD 状态)
       this.connectWebSocket(symbol);
+
+      // Step 3: 加载 CVD 数据 (必须在 WebSocket 连接之后，因为 connectWebSocket 会重置 CVD)
+      await this.loadCVDFromStorage(symbol);
 
       log.info('═══════════════════════════════════════════');
       log.info('  ✅ MarketService Started Successfully!');
@@ -977,6 +1402,11 @@ export class MarketService {
    */
   getPriceBuffer(tf: Timeframe = '5m'): Candle[] {
     return this.priceBuffers.get(tf)?.toArray() || [];
+  }
+
+  /** Return only candles explicitly confirmed final by the exchange stream. */
+  getFinalizedPriceBuffer(tf: Timeframe = '1m'): Candle[] {
+    return this.finalizedPriceBuffers.get(tf)?.toArray().map((bar) => ({ ...bar })) || [];
   }
 
   /**
@@ -1102,6 +1532,91 @@ export class MarketService {
     for (let i = start; i <= left; i++) {
       result.push(buffer.peekAt(i)!);
     }
+    return result;
+  }
+
+  /**
+   * 智能懒加载：当内存不足时，从 SQLite 读取更早的 1m，并按需聚合为 tf
+   */
+  getKlinesBeforeTimeSmart(tf: Timeframe, endTime: number, limit: number): Candle[] {
+    // 先从内存中取一部分
+    const fromBuffer = this.getKlinesBeforeTime(tf, endTime, limit);
+    if (fromBuffer.length >= limit) return fromBuffer;
+
+    const missing = limit - fromBuffer.length;
+    const earliestInBuffer = fromBuffer.length > 0 ? fromBuffer[0].time : endTime;
+
+    if (tf === '1m') {
+      // 直接从 SQLite 取更早的 1m
+      const older = klineSqliteService.getKlinesBefore(this.currentSymbol, earliestInBuffer, missing);
+      return [...older, ...fromBuffer].slice(-limit);
+    }
+
+    // 其他周期：从 SQLite 取对应分钟数的 1m，并本地聚合
+    const periodSeconds = Math.floor(TIMEFRAME_MS[tf] / 1000);
+    const rangeStart = earliestInBuffer - missing * periodSeconds;
+    const startAligned = Math.floor(rangeStart / periodSeconds) * periodSeconds;
+
+    const m1Range = klineSqliteService.getKlinesByTimeRange(
+      this.currentSymbol,
+      startAligned,
+      earliestInBuffer - 1
+    );
+
+    if (m1Range.length === 0) {
+      // DB 没有，直接返回已有部分
+      return fromBuffer;
+    }
+
+    const aggregated = this.aggregateFromM1Range(m1Range, periodSeconds, earliestInBuffer);
+    const need = Math.min(missing, aggregated.length);
+    const older = aggregated.slice(-need);
+    return [...older, ...fromBuffer].slice(-limit);
+  }
+
+  /**
+   * 将一段 1m 序列聚合为 periodSeconds 周期，且只返回 endTime 之前已完成的 K 线
+   * aggregatedBar.time 表示周期起始（秒）
+   */
+  private aggregateFromM1Range(m1: Candle[], periodSeconds: number, endTime: number): Candle[] {
+    if (m1.length === 0) return [];
+
+    const result: Candle[] = [];
+    let current: Candle | null = null;
+    let currentStart = 0;
+
+    for (const c of m1) {
+      const periodStart = Math.floor(c.time / periodSeconds) * periodSeconds;
+
+      if (current === null || periodStart !== currentStart) {
+        if (current !== null) {
+          // 只有完整周期且结束时间 <= endTime 的才保留
+          if (currentStart + periodSeconds <= endTime) {
+            result.push(current);
+          }
+        }
+        currentStart = periodStart;
+        current = {
+          time: periodStart,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume,
+        };
+      } else {
+        current.high = Math.max(current.high, c.high);
+        current.low = Math.min(current.low, c.low);
+        current.close = c.close;
+        current.volume += c.volume;
+      }
+    }
+
+    // 最后一根（如果完整并且结束 <= endTime）
+    if (current && currentStart + periodSeconds <= endTime) {
+      result.push(current);
+    }
+
     return result;
   }
 
@@ -1270,7 +1785,7 @@ export class MarketService {
    * 断开连接
    */
   async disconnect(): Promise<void> {
-    // 关闭 binance WebSocket
+    // 关闭 OKX WebSocket
     this.cleanupWebSocket();
     this.isConnected = false;
     

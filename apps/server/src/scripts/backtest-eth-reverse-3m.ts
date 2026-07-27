@@ -8,6 +8,7 @@
 import * as ccxt from 'ccxt';
 import { RSI, BollingerBands, EMA, ATR } from 'technicalindicators';
 import { ETH_ELITE_STRATEGIES } from '../config/eth-strategies.js';
+import { REGIME_CONFIG } from '../config/regime.js';
 
 // =============== 配置 ===============
 const CONFIG = {
@@ -19,14 +20,6 @@ const CONFIG = {
     'eth_ema_uptrend_short',          // EMA偏离+上涨趋势空（7天胜率最低）
     'eth_bb_above_europe_short',      // BB上轨上+欧盘空（30天仅20%）
   ],
-};
-
-// RegimeService 一致配置
-const REGIME_CONFIG = {
-  lookbackDaysForQuantile: 14,
-  highVolPct: 0.75,
-  trendUpPct: 0.55,
-  trendDownPct: 0.45,
 };
 
 type MarketRegime = 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE';

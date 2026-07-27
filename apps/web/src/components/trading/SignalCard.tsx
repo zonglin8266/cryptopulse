@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { useMarketStore } from '@/stores/marketStore';
 import { Card, Badge, Progress, Button } from '@/components/ui';
 import { signalTypeMap, formatPrice, formatTime, cn } from '@/lib/utils';
-import { ArrowUp, ArrowDown, Minus, Clock, Target, Zap, Timer, AlertCircle } from 'lucide-react';
+import { ArrowUp, ArrowDown, Minus, Clock, Target, Zap, Timer, AlertCircle, Activity, TrendingUp, Calendar } from 'lucide-react';
 import type { Signal } from '@/types';
 
 // 信号图标映射
@@ -18,6 +18,23 @@ const signalIcons = {
 
 // 信号显示有效期 (秒)
 const SIGNAL_DISPLAY_DURATION = 30;
+
+// 时段配置
+const sessionConfig: Record<string, { label: string; color: string; bg: string }> = {
+  asia: { label: '亚洲', color: 'text-yellow-600', bg: 'bg-yellow-500/10' },
+  europe: { label: '欧洲', color: 'text-blue-600', bg: 'bg-blue-500/10' },
+  us: { label: '美盘', color: 'text-purple-600', bg: 'bg-purple-500/10' },
+  late: { label: '晚盘', color: 'text-gray-600', bg: 'bg-gray-500/10' },
+  unknown: { label: '--', color: 'text-muted-foreground', bg: 'bg-muted' },
+};
+
+// v4.0 行情配置 - 简化为3种
+const regimeConfig: Record<string, { label: string; color: string; bg: string }> = {
+  BULLISH: { label: '看涨', color: 'text-bull', bg: 'bg-bull-muted' },
+  BEARISH: { label: '看跌', color: 'text-bear', bg: 'bg-bear-muted' },
+  SIDEWAYS: { label: '震荡', color: 'text-neutral', bg: 'bg-neutral/10' },
+  unknown: { label: '--', color: 'text-muted-foreground', bg: 'bg-muted' },
+};
 
 interface SignalCardProps {
   signal?: Signal | null;
@@ -167,12 +184,57 @@ export function SignalCard({ signal: propSignal, symbol }: SignalCardProps) {
             <span>{displayCountdown}s</span>
           </div>
           {/* 持续时间 */}
-          <Badge variant={duration === '30m' ? 'accent' : 'default'} size="sm">
-            {duration === '30m' ? '30分钟' : '10分钟'}
+          <Badge variant={duration === '30m' ? 'accent' : duration === '5m' ? 'default' : 'default'} size="sm">
+            {duration === '5m' ? '5分钟' : duration === '30m' ? '30分钟' : '10分钟'}
           </Badge>
         </div>
       </div>
 
+      {/* 时段 / 策略 / 行情 */}
+      <div className="grid grid-cols-3 gap-2 mb-3">
+        {/* 时段 */}
+        <div className="bg-muted rounded-md p-2">
+          <p className="text-[10px] text-muted-foreground mb-0.5 flex items-center gap-1">
+            <Calendar className="h-3 w-3" />时段
+          </p>
+          {(() => {
+            const sess = signal.session || 'unknown';
+            const conf = sessionConfig[sess] || sessionConfig.unknown;
+            return (
+              <span className={cn('text-xs font-medium px-1.5 py-0.5 rounded', conf.bg, conf.color)}>
+                {conf.label}
+              </span>
+            );
+          })()}
+        </div>
+        
+        {/* 策略 */}
+        <div className="bg-muted rounded-md p-2">
+          <p className="text-[10px] text-muted-foreground mb-0.5 flex items-center gap-1">
+            <Activity className="h-3 w-3" />策略
+          </p>
+          <span className="text-xs font-medium text-foreground truncate block" title={signal.strategyId}>
+            {signal.strategyId || '--'}
+          </span>
+        </div>
+        
+        {/* 行情 */}
+        <div className="bg-muted rounded-md p-2">
+          <p className="text-[10px] text-muted-foreground mb-0.5 flex items-center gap-1">
+            <TrendingUp className="h-3 w-3" />行情
+          </p>
+          {(() => {
+            const regime = signal.regime || 'unknown';
+            const conf = regimeConfig[regime] || regimeConfig.unknown;
+            return (
+              <span className={cn('text-xs font-medium px-1.5 py-0.5 rounded', conf.bg, conf.color)}>
+                {conf.label}
+              </span>
+            );
+          })()}
+        </div>
+      </div>
+      
       {/* 价格信息 */}
       <div className="grid grid-cols-2 gap-3 mb-3">
         <div className="bg-muted rounded-md p-2">

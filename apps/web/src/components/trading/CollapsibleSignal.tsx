@@ -10,6 +10,7 @@
  */
 
 import { useState, useEffect, useRef } from 'react';
+import Link from 'next/link';
 import { useMarketStore } from '@/stores/marketStore';
 import { signalTypeMap, formatPrice, formatTime, cn } from '@/lib/utils';
 import { ArrowUp, ArrowDown, Minus, ChevronDown, ChevronUp, Timer, Zap, AlertCircle, Target, BarChart3, X } from 'lucide-react';
@@ -28,6 +29,8 @@ const signalIcons = {
 
 // 信号显示有效期 (秒)
 const SIGNAL_DISPLAY_DURATION = 30;
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3005';
 
 interface CollapsibleSignalProps {
   symbol: string;
@@ -51,6 +54,27 @@ export function CollapsibleSignal({ symbol, className }: CollapsibleSignalProps)
   const lastSignalTimeRef = useRef<number | null>(null);
   // 策略分析弹窗
   const [showStrategyTable, setShowStrategyTable] = useState(false);
+  // 生产/验证策略计数 (用于无信号时说明现状)
+  const [strategyCounts, setStrategyCounts] = useState<{ enabled: number; validating: number } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/strategies?symbol=${symbol}`);
+        const data = await res.json();
+        if (cancelled || !data.success) return;
+        const list: Array<{ id: string; enabled: boolean }> = data.data.strategies;
+        setStrategyCounts({
+          enabled: list.filter(s => s.enabled).length,
+          validating: list.filter(s => s.id.startsWith('ngwatch_')).length,
+        });
+      } catch { /* 静默: 仅影响提示文案 */ }
+    };
+    load();
+    const interval = setInterval(load, 60000);
+    return () => { cancelled = true; clearInterval(interval); };
+  }, [symbol]);
   
   // 检测新信号并自动展开
   useEffect(() => {
@@ -108,9 +132,23 @@ export function CollapsibleSignal({ symbol, className }: CollapsibleSignalProps)
             <div className="w-6 h-6 rounded bg-muted flex items-center justify-center">
               <Target className="w-3.5 h-3.5 text-muted-foreground" />
             </div>
-            <span className="text-sm text-muted-foreground">
-              {displayName} 信号 · 等待中...
-            </span>
+            {strategyCounts && strategyCounts.enabled === 0 ? (
+              <span className="text-sm text-muted-foreground">
+                {displayName} · 无启用的生产策略
+                {strategyCounts.validating > 0 && (
+                  <>
+                    {' · '}
+                    <Link href="/pipeline" className="text-accent hover:underline">
+                      {strategyCounts.validating} 个候选验证中 →
+                    </Link>
+                  </>
+                )}
+              </span>
+            ) : (
+              <span className="text-sm text-muted-foreground">
+                {displayName} 信号 · 等待中...
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -204,7 +242,7 @@ export function CollapsibleSignal({ symbol, className }: CollapsibleSignalProps)
               {formatPrice(signal.price)}
             </span>
             <Badge variant={duration === '30m' ? 'accent' : 'default'} size="sm">
-              {duration}
+              {duration === '5m' ? '5分钟' : duration === '30m' ? '30分钟' : '10分钟'}
             </Badge>
           </div>
         </div>

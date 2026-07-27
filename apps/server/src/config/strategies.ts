@@ -5,17 +5,28 @@
  * 前端可以实时查看和控制策略启用状态
  */
 
+// 行情类型 - 支持旧类型和 HMM 类型
+export type RegimeType = 
+  | 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE'
+  | 'Squeeze' | 'Range' | 'Weak Trend' | 'Strong Trend' | 'Choppy High-Vol' | 'Volatility Spike';
+
+// 结构化因子定义 - 用于精确传递因子参数
+export interface StructuredFactor {
+  id: string;      // 因子ID，如 'PIN_SHORT', 'RSI_OVERBOUGHT'
+  value: number;   // 因子参数值，如 2.5, 70
+}
+
 export interface StrategyConfig {
   id: string;                    // 策略唯一ID
   name: string;                  // 策略名称
   description: string;           // 策略描述
   direction: 'long' | 'short';   // 交易方向
-  holdingPeriod: '10m' | '30m';  // 持仓周期 (10分钟或30分钟)
+  holdingPeriod: '3m' | '5m' | '10m' | '15m' | '30m';  // 持仓周期 (3/5/10/15/30分钟)
   enabled: boolean;              // 是否启用
   
   // 适用条件
   sessions: ('asia' | 'europe' | 'us' | 'late')[];  // 适用时段
-  regimes: ('BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE')[];  // 适用行情
+  regimes: RegimeType[];  // 适用行情 (支持旧类型和 HMM 类型)
   
   // 历史统计
   historicalWinRate: number;     // 历史胜率 (%)
@@ -30,7 +41,7 @@ export interface StrategyConfig {
     lastUpdated: number;
   };
   
-  // 条件参数 (用于匹配)
+  // 条件参数 (用于匹配) - 旧版兼容
   conditions: {
     rsiMin?: number;
     rsiMax?: number;
@@ -46,193 +57,56 @@ export interface StrategyConfig {
     belowEma?: boolean;     // 价格在EMA下方
     aboveEma?: boolean;     // 价格在EMA上方
   };
+  
+  // 结构化因子列表 - 新版精确参数传递
+  // 如: [{ id: 'PIN_SHORT', value: 2.5 }, { id: 'VOL_SHRINK', value: 0.5 }]
+  structuredFactors?: StructuredFactor[];
 }
 
-// 12个精英策略 (胜率>60%)
-export const ELITE_STRATEGIES: StrategyConfig[] = [
-  // ===== 核心高胜率策略 (>70%) =====
-  {
-    id: 'long_cycle_up',
-    name: '长周期涨',
-    description: '20根K线涨幅>1.5%时做空，利用超涨回调',
-    direction: 'short',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['asia', 'europe', 'us', 'late'],
-    regimes: ['BULLISH', 'SIDEWAYS', 'VOLATILE'],
-    historicalWinRate: 82,
-    historicalTrades: 45,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { momMin: 1.5, momPeriod: 20 },
-  },
-  {
-    id: 'late_drop',
-    name: '晚间下跌',
-    description: '晚间时段(21:00-08:00 UTC)下跌>0.4%时做多',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['late'],
-    regimes: ['BEARISH', 'SIDEWAYS'],
-    historicalWinRate: 71,
-    historicalTrades: 38,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { momMax: -0.4, momPeriod: 10 },
-  },
-  {
-    id: 'us_overbought',
-    name: '美盘超涨',
-    description: '美盘时段涨幅>0.7%时做空',
-    direction: 'short',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['us'],
-    regimes: ['BULLISH', 'VOLATILE'],
-    historicalWinRate: 71,
-    historicalTrades: 42,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { momMin: 0.7, momPeriod: 10 },
-  },
-  
-  // ===== 高胜率策略 (65-70%) =====
-  {
-    id: 'doji_long',
-    name: 'Doji多',
-    description: 'Doji形态+下跌>0.3%时做多(非亚盘)',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['europe', 'us', 'late'],
-    regimes: ['BEARISH', 'SIDEWAYS'],
-    historicalWinRate: 69,
-    historicalTrades: 35,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { doji: true, momMax: -0.3, momPeriod: 5 },
-  },
-  {
-    id: 'bb_narrow_long',
-    name: 'BB收窄多',
-    description: 'BB宽度<2%且价格触下轨时做多(非亚盘)',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['europe', 'us', 'late'],
-    regimes: ['SIDEWAYS'],
-    historicalWinRate: 67,
-    historicalTrades: 48,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { bbPosition: 'below_lower', bbWidthMax: 2 },
-  },
-  {
-    id: 'low_vol_drop',
-    name: '缩量跌',
-    description: '成交量<60%均值且下跌>0.3%时做多(非亚盘)',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['europe', 'us', 'late'],
-    regimes: ['BEARISH', 'SIDEWAYS'],
-    historicalWinRate: 65,
-    historicalTrades: 40,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { volumeRatioMax: 0.6, momMax: -0.3, momPeriod: 5 },
-  },
-  {
-    id: 'overbought_pullback',
-    name: '超涨回调',
-    description: '10根K线涨幅>1%时做空',
-    direction: 'short',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['asia', 'europe', 'us', 'late'],
-    regimes: ['BULLISH', 'VOLATILE'],
-    historicalWinRate: 65,
-    historicalTrades: 52,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { momMin: 1.0, momPeriod: 10 },
-  },
-  
-  // ===== 中等胜率策略 (60-65%) =====
-  {
-    id: 'us_rsi_low',
-    name: '美盘RSI低',
-    description: '美盘时段RSI<30时做多',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['us'],
-    regimes: ['BEARISH', 'SIDEWAYS'],
-    historicalWinRate: 64,
-    historicalTrades: 28,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { rsiMax: 30 },
-  },
-  {
-    id: 'vol_spike_reversal',
-    name: '波动反转多',
-    description: 'ATR放大+下跌>0.3%时做多(非亚盘)',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['europe', 'us', 'late'],
-    regimes: ['VOLATILE'],
-    historicalWinRate: 64,
-    historicalTrades: 33,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { atrSpike: true, momMax: -0.3, momPeriod: 5 },
-  },
-  {
-    id: 'below_ema_long',
-    name: 'EMA下多',
-    description: '价格在EMA20下方+RSI<40+下跌>0.2%时做多(非亚盘)',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['europe', 'us', 'late'],
-    regimes: ['BEARISH', 'SIDEWAYS'],
-    historicalWinRate: 64,
-    historicalTrades: 36,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { belowEma: true, rsiMax: 40, momMax: -0.2, momPeriod: 5 },
-  },
-  {
-    id: 'bb_rsi_short',
-    name: 'BB+RSI空',
-    description: '价格突破BB上轨+RSI>68+涨幅>0.2%时做空',
-    direction: 'short',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['asia', 'europe', 'us', 'late'],
-    regimes: ['BULLISH', 'VOLATILE'],
-    historicalWinRate: 62,
-    historicalTrades: 44,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { bbPosition: 'above_upper', rsiMin: 68, momMin: 0.2, momPeriod: 5 },
-  },
-  {
-    id: 'bb_rsi_long',
-    name: 'BB+RSI多',
-    description: '价格触BB下轨+RSI<32+下跌>0.2%时做多(非亚盘)',
-    direction: 'long',
-    holdingPeriod: '10m',
-    enabled: true,
-    sessions: ['europe', 'us', 'late'],
-    regimes: ['BEARISH', 'SIDEWAYS'],
-    historicalWinRate: 61,
-    historicalTrades: 41,
-    stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, lastUpdated: 0 },
-    conditions: { bbPosition: 'below_lower', rsiMax: 32, momMax: -0.2, momPeriod: 5 },
-  },
-];
+// 策略列表 (动态添加，初始为空)
+export const ELITE_STRATEGIES: StrategyConfig[] = [];
+
+import { strategyPersistence } from '../services/StrategyPersistence.js';
+
+function persistStrategyEnabled(
+  strategy: StrategyConfig,
+  symbol: string,
+  enabled: boolean,
+): boolean {
+  const updated = { ...strategy, enabled };
+  return strategyPersistence.updateEnabled(strategy.id, enabled)
+    || strategyPersistence.saveStrategy(updated, symbol);
+}
 
 // 策略管理器
 class StrategyManager {
   private strategies: Map<string, StrategyConfig> = new Map();
+  private symbol: string;
+  private initialized: boolean = false;
   
-  constructor() {
-    // 加载所有策略
+  constructor(symbol: string = 'BTCUSDT') {
+    this.symbol = symbol;
+    // 加载硬编码策略
     for (const strategy of ELITE_STRATEGIES) {
       this.strategies.set(strategy.id, { ...strategy });
+    }
+  }
+  
+  // 延迟初始化 - 加载持久化策略
+  async initialize() {
+    if (this.initialized) return;
+    
+    try {
+      const savedStrategies = strategyPersistence.loadStrategies(this.symbol);
+      
+      for (const strategy of savedStrategies) {
+        this.strategies.set(strategy.id, strategy);
+      }
+      
+      this.initialized = true;
+      console.log(`[StrategyManager] ${this.symbol} 加载了 ${savedStrategies.length} 个持久化策略`);
+    } catch (error) {
+      console.error('[StrategyManager] 加载持久化策略失败:', error);
     }
   }
   
@@ -255,6 +129,9 @@ class StrategyManager {
   setStrategyEnabled(id: string, enabled: boolean): boolean {
     const strategy = this.strategies.get(id);
     if (strategy) {
+      if (!persistStrategyEnabled(strategy, this.symbol, enabled)) {
+        return false;
+      }
       strategy.enabled = enabled;
       return true;
     }
@@ -266,6 +143,35 @@ class StrategyManager {
     for (const id of ids) {
       this.setStrategyEnabled(id, enabled);
     }
+  }
+  
+  // 删除策略
+  deleteStrategy(id: string): boolean {
+    const deleted = this.strategies.delete(id);
+    if (deleted) {
+      // 同步删除持久化数据
+      strategyPersistence.deleteStrategy(id);
+    }
+    return deleted;
+  }
+  
+  // 添加新策略 (支持可选 symbol 参数，默认使用管理器的 symbol)
+  addStrategy(strategy: StrategyConfig, symbol?: string): boolean {
+    // 检查 id 是否已存在
+    if (this.strategies.has(strategy.id)) {
+      return false;
+    }
+    this.strategies.set(strategy.id, { ...strategy });
+    
+    // 同步保存到持久化存储
+    strategyPersistence.saveStrategy(strategy, symbol || this.symbol);
+    
+    return true;
+  }
+  
+  // 启用/禁用策略 (并持久化)
+  setStrategyEnabledWithPersist(id: string, enabled: boolean): boolean {
+    return this.setStrategyEnabled(id, enabled);
   }
   
   // 更新策略统计
@@ -376,20 +282,26 @@ const SESSION_FACTOR_MAP: Record<string, string> = {
   'late_session': 'late',
 };
 
-// 因子到行情的映射
+// 因子到行情的映射 (HMM 6种行情)
 const REGIME_FACTOR_MAP: Record<string, string> = {
-  'sideways': 'SIDEWAYS',
-  'volatile': 'VOLATILE',
-  'bullish_regime': 'BULLISH',
-  'bearish_regime': 'BEARISH',
+  // HMM 行情类型
+  'squeeze': 'Squeeze',                 // 挤压盘整
+  'range': 'Range',                     // 区间震荡
+  'weak_trend': 'Weak Trend',           // 弱势趋势
+  'strong_trend': 'Strong Trend',       // 强势趋势
+  'choppy_high_vol': 'Choppy High-Vol', // 高波震荡
+  'volatility_spike': 'Volatility Spike', // 剧烈波动
 };
 
+type SessionType = 'asia' | 'europe' | 'us' | 'late';
+
 // 从因子中提取时段限制
-function extractSessionsFromFactors(factors: string[]): string[] {
-  const sessions: string[] = [];
+function extractSessionsFromFactors(factors: string[]): SessionType[] {
+  const sessions: SessionType[] = [];
   for (const factor of factors) {
-    if (SESSION_FACTOR_MAP[factor]) {
-      sessions.push(SESSION_FACTOR_MAP[factor]);
+    const mapped = SESSION_FACTOR_MAP[factor];
+    if (mapped) {
+      sessions.push(mapped as SessionType);
     }
   }
   // 如果没有时段因子，则适用所有时段
@@ -397,15 +309,18 @@ function extractSessionsFromFactors(factors: string[]): string[] {
 }
 
 // 从因子中提取行情限制
-function extractRegimesFromFactors(factors: string[]): string[] {
-  const regimes: string[] = [];
+function extractRegimesFromFactors(factors: string[]): RegimeType[] {
+  const regimes: RegimeType[] = [];
   for (const factor of factors) {
-    if (REGIME_FACTOR_MAP[factor]) {
-      regimes.push(REGIME_FACTOR_MAP[factor]);
+    const mapped = REGIME_FACTOR_MAP[factor];
+    if (mapped) {
+      regimes.push(mapped as RegimeType);
     }
   }
-  // 如果没有行情因子，则适用所有行情
-  return regimes.length > 0 ? regimes : ['BULLISH', 'BEARISH', 'SIDEWAYS', 'VOLATILE'];
+  // 如果没有行情因子，则适用所有 HMM 行情
+  return regimes.length > 0 ? regimes : [
+    'Squeeze', 'Range', 'Weak Trend', 'Strong Trend', 'Choppy High-Vol', 'Volatility Spike'
+  ];
 }
 
 // 将 BTC 因子策略适配为通用 StrategyConfig 格式
@@ -432,11 +347,63 @@ function adaptBtcFactorStrategy(btcStrategy: BtcFactorStrategy): StrategyConfig 
 class BtcFactorStrategyManager {
   private strategies: Map<string, StrategyConfig> = new Map();
   private factorStrategies: Map<string, BtcFactorStrategy> = new Map();
+  private initialized: boolean = false;
   
   constructor() {
     for (const strategy of BTC_FACTOR_STRATEGIES) {
       this.strategies.set(strategy.id, adaptBtcFactorStrategy(strategy));
       this.factorStrategies.set(strategy.id, { ...strategy });
+    }
+  }
+
+  private toFactorStrategy(
+    strategy: StrategyConfig & { factors?: string[] },
+  ): BtcFactorStrategy | null {
+    if (!strategy.factors || strategy.factors.length === 0) {
+      return null;
+    }
+    return {
+      id: strategy.id,
+      name: strategy.name,
+      description: strategy.description,
+      direction: strategy.direction,
+      holdingPeriod: '10m',
+      enabled: strategy.enabled,
+      sessions: strategy.sessions as ('asia' | 'europe' | 'us' | 'late')[],
+      regimes: strategy.regimes,
+      historicalWinRate: strategy.historicalWinRate,
+      historicalTrades: strategy.historicalTrades,
+      factors: strategy.factors,
+      structuredFactors: (strategy as any).structuredFactors,
+      stats: strategy.stats,
+    };
+  }
+
+  private upsertStrategy(strategy: StrategyConfig & { factors?: string[] }): void {
+    this.strategies.set(strategy.id, { ...strategy });
+    const factorStrategy = this.toFactorStrategy(strategy);
+    if (factorStrategy) {
+      this.factorStrategies.set(strategy.id, factorStrategy);
+    } else {
+      this.factorStrategies.delete(strategy.id);
+    }
+  }
+  
+  // 延迟初始化 - 加载持久化策略
+  async initialize() {
+    if (this.initialized) return;
+    
+    try {
+      const savedStrategies = strategyPersistence.loadStrategies('BTCUSDT');
+      
+      for (const strategy of savedStrategies) {
+        this.upsertStrategy(strategy as StrategyConfig & { factors?: string[] });
+      }
+      
+      this.initialized = true;
+      console.log(`[BtcFactorStrategyManager] 加载了 ${savedStrategies.length} 个持久化策略 (因子策略: ${this.factorStrategies.size})`);
+    } catch (error) {
+      console.error('[BtcFactorStrategyManager] 加载持久化策略失败:', error);
     }
   }
   
@@ -462,10 +429,16 @@ class BtcFactorStrategyManager {
   
   setStrategyEnabled(id: string, enabled: boolean): boolean {
     const strategy = this.strategies.get(id);
-    const factorStrategy = this.factorStrategies.get(id);
-    if (strategy && factorStrategy) {
+    if (strategy) {
+      if (!persistStrategyEnabled(strategy, 'BTCUSDT', enabled)) {
+        return false;
+      }
       strategy.enabled = enabled;
-      factorStrategy.enabled = enabled;
+      // 也更新 factorStrategies 中的状态
+      const factorStrategy = this.factorStrategies.get(id);
+      if (factorStrategy) {
+        factorStrategy.enabled = enabled;
+      }
       return true;
     }
     return false;
@@ -475,6 +448,30 @@ class BtcFactorStrategyManager {
     for (const id of ids) {
       this.setStrategyEnabled(id, enabled);
     }
+  }
+  
+  // 删除策略
+  deleteStrategy(id: string): boolean {
+    this.factorStrategies.delete(id);
+    const deleted = this.strategies.delete(id);
+    if (deleted) {
+      // 同步删除持久化数据
+      strategyPersistence.deleteStrategy(id);
+    }
+    return deleted;
+  }
+  
+  // 添加新策略 (支持 factors 字段)
+  addStrategy(strategy: StrategyConfig & { factors?: string[] }, symbol: string = 'BTCUSDT'): boolean {
+    if (this.strategies.has(strategy.id)) {
+      return false;
+    }
+    this.upsertStrategy(strategy);
+    
+    // 同步保存到持久化存储 - 使用传入的 symbol
+    strategyPersistence.saveStrategy(strategy, symbol);
+    
+    return true;
   }
   
   updateStrategyStats(id: string, result: 'WIN' | 'LOSS'): void {
@@ -571,11 +568,30 @@ function adaptEthStrategy(ethStrategy: EthStrategyConfig): StrategyConfig {
 
 class EthStrategyManager {
   private strategies: Map<string, StrategyConfig> = new Map();
+  private initialized: boolean = false;
   
   constructor() {
     // 加载所有 ETH 策略
     for (const strategy of ETH_ELITE_STRATEGIES) {
       this.strategies.set(strategy.id, adaptEthStrategy(strategy));
+    }
+  }
+  
+  // 延迟初始化 - 加载持久化策略
+  async initialize() {
+    if (this.initialized) return;
+    
+    try {
+      const savedStrategies = strategyPersistence.loadStrategies('ETHUSDT');
+      
+      for (const strategy of savedStrategies) {
+        this.strategies.set(strategy.id, strategy);
+      }
+      
+      this.initialized = true;
+      console.log(`[EthStrategyManager] 加载了 ${savedStrategies.length} 个持久化策略`);
+    } catch (error) {
+      console.error('[EthStrategyManager] 加载持久化策略失败:', error);
     }
   }
   
@@ -594,6 +610,9 @@ class EthStrategyManager {
   setStrategyEnabled(id: string, enabled: boolean): boolean {
     const strategy = this.strategies.get(id);
     if (strategy) {
+      if (!persistStrategyEnabled(strategy, 'ETHUSDT', enabled)) {
+        return false;
+      }
       strategy.enabled = enabled;
       return true;
     }
@@ -604,6 +623,29 @@ class EthStrategyManager {
     for (const id of ids) {
       this.setStrategyEnabled(id, enabled);
     }
+  }
+  
+  // 删除策略
+  deleteStrategy(id: string): boolean {
+    const deleted = this.strategies.delete(id);
+    if (deleted) {
+      // 同步删除持久化数据
+      strategyPersistence.deleteStrategy(id);
+    }
+    return deleted;
+  }
+  
+  // 添加新策略 (symbol 参数为了与 BtcFactorStrategyManager 接口一致，但 ETH 始终使用 ETHUSDT)
+  addStrategy(strategy: StrategyConfig, _symbol?: string): boolean {
+    if (this.strategies.has(strategy.id)) {
+      return false;
+    }
+    this.strategies.set(strategy.id, { ...strategy });
+    
+    // 同步保存到持久化存储 - ETH 策略始终保存为 ETHUSDT
+    strategyPersistence.saveStrategy(strategy, 'ETHUSDT');
+    
+    return true;
   }
   
   updateStrategyStats(id: string, result: 'WIN' | 'LOSS'): void {
@@ -681,4 +723,14 @@ export function getStrategyManager(symbol?: string) {
   }
   // BTC 使用因子策略管理器
   return btcFactorStrategyManager;
+}
+
+// 初始化所有策略管理器 (加载持久化策略)
+export async function initializeStrategyManagers() {
+  await Promise.all([
+    strategyManager.initialize(),
+    btcFactorStrategyManager.initialize(),
+    ethStrategyManager.initialize(),
+  ]);
+  console.log('[StrategyManagers] 所有策略管理器初始化完成');
 }

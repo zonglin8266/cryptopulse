@@ -7,6 +7,7 @@
 
 import ccxt from 'ccxt';
 import { RSI, ATR, EMA, BollingerBands } from 'technicalindicators';
+import { REGIME_CONFIG } from '../config/regime.js';
 
 interface Candle { time: number; open: number; high: number; low: number; close: number; volume: number; }
  type MarketRegime = 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE';
@@ -17,21 +18,6 @@ const CFG = {
   holdBars: 2,
   cooldownBars: 1,
 };
-
-// Inline regime config (same as RegimeService)
-const REGIME_CONFIG = {
-  method: 'indicator',
-  lookbackDaysForQuantile: 45,
-  minDwellBars: 3,
-  voteWindow: 3,
-  highVolPct: 0.8,
-  lowVolPct: 0.2,
-  trendUpPct: 0.65,
-  trendDownPct: 0.35,
-  extremeUpPct: 0.9,
-  extremeDownPct: 0.1,
-  fourHourOpposePct: 0.7,
-} as const;
 
 function sleep(ms: number){ return new Promise(r=>setTimeout(r, ms)); }
 async function fetchTF(exchange: ccxt.binance, symbol: string, tf: string, days: number): Promise<Candle[]> {

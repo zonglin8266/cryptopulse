@@ -120,13 +120,12 @@ export const signalTypeMap = {
 } as const;
 
 /**
- * 市场状态映射
+ * 市场状态映射 - v4.0 只有3种行情
  */
 export const regimeMap = {
-  BULLISH: { label: '牛市', color: 'from-green-600 to-green-500', icon: '🐂', textColor: 'text-white' },
-  BEARISH: { label: '熊市', color: 'from-red-600 to-red-500', icon: '🐻', textColor: 'text-white' },
-  SIDEWAYS: { label: '震荡', color: 'from-yellow-600 to-yellow-500', icon: '↔️', textColor: 'text-white' },
-  VOLATILE: { label: '熔断', color: 'from-purple-600 to-purple-500', icon: '⚡', textColor: 'text-white' },
+  BULLISH: { label: '上涨', color: 'from-green-600 to-green-500', icon: '🟢', textColor: 'text-white' },
+  BEARISH: { label: '下跌', color: 'from-red-600 to-red-500', icon: '🔴', textColor: 'text-white' },
+  SIDEWAYS: { label: '震荡', color: 'from-slate-500 to-slate-400', icon: '⚪', textColor: 'text-white' },
 } as const;
 
 /**
@@ -154,5 +153,7 @@ export const timeframeMap = {
 
 export type SignalType = keyof typeof signalTypeMap;
 export type MarketRegime = keyof typeof regimeMap;
+// v4.0 简化行情类型
+export type RegimeType = 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
 export type StrategyType = keyof typeof strategyMap;
 export type Timeframe = keyof typeof timeframeMap;

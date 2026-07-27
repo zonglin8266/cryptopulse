@@ -1,30 +1,66 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useMarketStore } from '@/stores/marketStore';
 import { regimeMap, signalTypeMap, formatPrice, type MarketRegime } from '@/lib/utils';
 import { cn } from '@/lib/utils';
-import { TrendingUp, TrendingDown, Minus, Zap, ArrowUp, ArrowDown } from 'lucide-react';
+import { TrendingUp, TrendingDown, Minus, Zap, ArrowUp, ArrowDown, Activity, Layers, Gauge, AlertCircle, RefreshCw } from 'lucide-react';
+import type { RegimeType } from '@/lib/utils';
 
-// Regime 图标映射
-const regimeIcons: Record<MarketRegime, typeof TrendingUp> = {
+// API 基础地址
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3005';
+
+// v4.0 只有3种行情的图标映射
+const regimeIcons: Record<string, typeof TrendingUp> = {
   BULLISH: TrendingUp,
   BEARISH: TrendingDown,
   SIDEWAYS: Minus,
-  VOLATILE: Zap,
 };
 
 // 信号显示时长 (30秒)
 const SIGNAL_DISPLAY_DURATION = 30 * 1000;
 
 export function RegimeBar() {
-  const marketRegime = useMarketStore((s) => s.marketRegime);
   const signalHistory = useMarketStore((s) => s.signalHistory);
-  const regime = regimeMap[marketRegime];
-  const Icon = regimeIcons[marketRegime];
+  const [marketRegime, setMarketRegime] = useState<MarketRegime>('SIDEWAYS');
+  const [hmmAvailable, setHmmAvailable] = useState(false);
+  const regime = regimeMap[marketRegime] || regimeMap['SIDEWAYS'];
+  const Icon = regimeIcons[marketRegime] || Minus;
 
-  // 特殊处理熔断状态
-  const isVolatile = marketRegime === 'VOLATILE';
+  // v4.0: 不再需要高波动状态
+  const isVolatile = false;
+
+  // 从后端获取 HMM/Sniper 行情状态
+  const fetchRegime = useCallback(async () => {
+    try {
+      // 统一从 SQLite 缓存读取（与触发一致）：取 5m 最新 1 条
+      const res = await fetch(`${API_BASE}/api/regime/multi-timeframe?symbol=BTCUSDT&timeframe=5m&limit=1`);
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.regimes) && data.regimes.length > 0) {
+        const last = data.regimes[data.regimes.length - 1];
+        if (last?.regime) {
+          setMarketRegime(last.regime as MarketRegime);
+          setHmmAvailable(false);
+          return;
+        }
+      }
+      
+      // 回退：使用旧状态接口
+      const fb = await fetch(`${API_BASE}/api/regime/status`);
+      const fbJson = await fb.json();
+      if (fbJson?.currentRegime) {
+        setMarketRegime(fbJson.currentRegime as MarketRegime);
+        setHmmAvailable(false);
+      }
+    } catch { /* ignore */ }
+  }, []);
+
+  // 定期刷新行情状态 (每 10 秒)
+  useEffect(() => {
+    fetchRegime();
+    const interval = setInterval(fetchRegime, 10000);
+    return () => clearInterval(interval);
+  }, [fetchRegime]);
 
   // 获取最新信号
   const latestSignal = signalHistory[0];
@@ -131,13 +167,13 @@ export function RegimeBar() {
 
       {/* 状态文字 */}
       <span className="font-semibold tracking-wide">
-        AI 宏观判断: {regime.label}
+        当前行情: {regime.label}
       </span>
 
       {/* Emoji */}
       <span className="text-base">{regime.icon}</span>
 
-      {/* 熔断警告 */}
+      {/* 高波动警告 */}
       {isVolatile && (
         <span className="ml-2 px-2 py-0.5 bg-white/20 rounded text-xs animate-countdown-blink">
           ⚠️ 高波动警告

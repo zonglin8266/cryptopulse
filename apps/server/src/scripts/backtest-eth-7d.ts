@@ -10,6 +10,7 @@
 import * as ccxt from 'ccxt';
 import { RSI, BollingerBands, EMA, ATR } from 'technicalindicators';
 import { ETH_ELITE_STRATEGIES } from '../config/eth-strategies.js';
+import { REGIME_CONFIG } from '../config/regime.js';
 
 // ============================================================
 // 配置
@@ -21,14 +22,6 @@ const CONFIG = {
   holdingBars: 2,        // 持仓 2 根 10m K线 = 20 分钟
   cooldownBars: 3,       // 同策略冷却 3 根 = 30 分钟
   minTradesPerRegime: 5, // 最小样本量
-};
-
-// 服务器 RegimeService 使用的配置
-const REGIME_CONFIG = {
-  lookbackDaysForQuantile: 14,
-  highVolPct: 0.75,
-  trendUpPct: 0.55,
-  trendDownPct: 0.45,
 };
 
 type MarketRegime = 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'VOLATILE';

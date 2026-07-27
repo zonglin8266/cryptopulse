@@ -9,6 +9,7 @@
 
 import ccxt from 'ccxt';
 import { RSI, BollingerBands, EMA, ATR, MACD } from 'technicalindicators';
+import { REGIME_CONFIG } from '../config/regime.js';
 
 // ============================================================
 // 类型定义
@@ -33,7 +34,7 @@ interface ComboStat {
 }
 
 // ============================================================
-// 配置 (与 REGIME_CONFIG 一致)
+// 配置
 // ============================================================
 
 const CFG = {
@@ -42,19 +43,6 @@ const CFG = {
   holdBars: 2,       // 10m = 2×5m
   minSignals: 15,    // 最小信号数
   minWinRate: 64,    // 最低胜率
-};
-
-// 与服务器 regime.ts 一致的配置
-const REGIME_CONFIG = {
-  lookbackDaysForQuantile: 14,
-  minDwellBars: 2,
-  voteWindow: 3,
-  highVolPct: 0.75,
-  trendUpPct: 0.55,
-  trendDownPct: 0.45,
-  extremeUpPct: 0.85,
-  extremeDownPct: 0.15,
-  fourHourOpposePct: 0.6,
 };
 
 // ============================================================

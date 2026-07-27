@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from '@/components/ui';
 import { Webhook, X, Plus, Trash2, Send, Check, AlertCircle, Loader2 } from 'lucide-react';
 
@@ -19,12 +20,28 @@ interface WebhookFilters {
   btcEnabled: boolean;
   ethEnabled: boolean;
   minWinRate: number;
+  // 时长过滤
+  duration5mEnabled: boolean;
+  duration10mEnabled: boolean;
+  duration30mEnabled: boolean;
 }
 
 type BettingMode = 'flat' | 'win_ladder' | 'loss_ladder';
 
+// 单个 URL 配置
+interface WebhookUrlConfig {
+  url: string;
+  signalEnabled: boolean;
+  resultEnabled: boolean;
+  // 时长过滤 (每个 URL 独立控制)
+  duration5mEnabled?: boolean;
+  duration10mEnabled?: boolean;
+  duration30mEnabled?: boolean;
+}
+
 interface WebhookConfig {
-  urls: string[];
+  urls: string[];                  // 兼容旧版
+  urlConfigs: WebhookUrlConfig[];  // 新版: 每个 URL 的独立配置
   enabled: boolean;
   timeout: number;
   filters: WebhookFilters;
@@ -34,6 +51,8 @@ interface WebhookConfig {
   winAmounts?: string[];           // 1/2/3 连胜金额
   lossAmounts?: string[];          // 1/2/3 连败金额
   currentStreak?: number;          // 当前连胜/连亏
+  resultNotificationEnabled?: boolean;  // 结果通知开关
+  resultTemplate?: string;         // 结果通知模板
 }
 
 const DEFAULT_FILTERS: WebhookFilters = {
@@ -41,12 +60,30 @@ const DEFAULT_FILTERS: WebhookFilters = {
   btcEnabled: true,
   ethEnabled: true,
   minWinRate: 0,
+  // 默认推送所有时长
+  duration5mEnabled: true,
+  duration10mEnabled: true,
+  duration30mEnabled: true,
 };
+
+// 默认结果通知模板
+const DEFAULT_RESULT_TEMPLATE = JSON.stringify({
+  '类型': '结果',
+  '结果': '{{result}}',
+  '入场时间': '{{entryTime}}',
+  '入场价': '{{entryPrice}}',
+  '结算价': '{{exitPrice}}',
+  '盈亏点数': '{{pnl}}',
+  '策略': '{{strategy}}',
+  'AI总结': '{{aiSummary}}',
+  '今日统计': '{{todayStats}}',
+}, null, 2);
 
 export function WebhookConfig() {
   const [isOpen, setIsOpen] = useState(false);
   const [config, setConfig] = useState<WebhookConfig>({ 
     urls: [], 
+    urlConfigs: [],
     enabled: true, 
     timeout: 5000, 
     filters: DEFAULT_FILTERS, 
@@ -56,6 +93,8 @@ export function WebhookConfig() {
     winAmounts: ['3', '3', '3'],
     lossAmounts: ['3', '3', '3'],
     currentStreak: 0,
+    resultNotificationEnabled: true,
+    resultTemplate: DEFAULT_RESULT_TEMPLATE,
   });
   const [stats, setStats] = useState<WebhookStats | null>(null);
   const [newUrl, setNewUrl] = useState('');
@@ -83,11 +122,12 @@ export function WebhookConfig() {
   }, [isOpen, fetchConfig]);
 
   const handleAddUrl = async () => {
-    if (!newUrl.trim()) return;
+    const urlToAdd = newUrl.trim();
+    if (!urlToAdd) return;
     
     // 基本 URL 验证
     try {
-      new URL(newUrl);
+      new URL(urlToAdd);
     } catch {
       alert('请输入有效的 URL');
       return;
@@ -98,37 +138,56 @@ export function WebhookConfig() {
       const res = await fetch(`${API_URL}/api/webhook/add`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: newUrl }),
+        body: JSON.stringify({ url: urlToAdd }),
       });
       const data = await res.json();
       if (data.success) {
         setNewUrl('');
-        fetchConfig();
+        // 直接更新本地状态
+        if (data.config) {
+          setConfig(data.config);
+          setStats(prev => prev ? { ...prev, urlCount: data.config.urls.length } : null);
+        } else {
+          await fetchConfig();
+        }
       } else {
-        alert(data.error || '添加失败');
+        alert(data.error || data.message || '添加失败');
       }
     } catch (err) {
       console.error('Failed to add URL:', err);
-      alert('添加失败');
+      alert('添加失败，请检查网络连接');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleRemoveUrl = async (url: string) => {
+  const handleRemoveUrl = async (urlToRemove: string) => {
+    if (!confirm(`确定要删除这个地址吗？\n${urlToRemove}`)) {
+      return;
+    }
+    
     setLoading(true);
     try {
       const res = await fetch(`${API_URL}/api/webhook/remove`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url: urlToRemove }),
       });
       const data = await res.json();
       if (data.success) {
-        fetchConfig();
+        // 直接更新本地状态
+        if (data.config) {
+          setConfig(data.config);
+          setStats(prev => prev ? { ...prev, urlCount: data.config.urls.length } : null);
+        } else {
+          await fetchConfig();
+        }
+      } else {
+        alert(data.error || '删除失败');
       }
     } catch (err) {
       console.error('Failed to remove URL:', err);
+      alert('删除失败，请检查网络连接');
     } finally {
       setLoading(false);
     }
@@ -178,6 +237,8 @@ export function WebhookConfig() {
     baseAmount: string;
     winAmounts: string[];
     lossAmounts: string[];
+    resultNotificationEnabled: boolean;
+    resultTemplate: string;
   }>) => {
     try {
       const res = await fetch(`${API_URL}/api/webhook/settings`, {
@@ -204,6 +265,27 @@ export function WebhookConfig() {
     }
 
     await saveSettings({ defaultAmount: trimmed, baseAmount: trimmed });
+  };
+
+  // 更新单个 URL 的配置
+  const handleUrlConfigChange = async (
+    url: string, 
+    key: 'signalEnabled' | 'resultEnabled' | 'duration5mEnabled' | 'duration10mEnabled' | 'duration30mEnabled', 
+    value: boolean
+  ) => {
+    try {
+      const res = await fetch(`${API_URL}/api/webhook/url-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, [key]: value }),
+      });
+      const data = await res.json();
+      if (data.success && data.config) {
+        setConfig(data.config);
+      }
+    } catch (err) {
+      console.error('Failed to update URL config:', err);
+    }
   };
 
   const handleTest = async (url?: string) => {
@@ -260,17 +342,19 @@ export function WebhookConfig() {
         )}
       </Button>
 
-      {/* 弹窗 */}
-      {isOpen && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center">
+      {/* 弹窗 - 使用 Portal 渲染到 body */}
+      {isOpen && typeof document !== 'undefined' && createPortal(
+        <div 
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-4"
+        >
           {/* 背景遮罩 */}
           <div 
-            className="absolute inset-0 bg-black/50 backdrop-blur-sm"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setIsOpen(false)}
           />
           
           {/* 弹窗内容 */}
-          <div className="relative bg-card border border-border rounded-xl shadow-xl w-full max-w-lg mx-4 max-h-[80vh] overflow-hidden">
+          <div className="relative z-10 bg-card border border-border rounded-xl shadow-2xl w-full max-w-lg max-h-[85vh] overflow-hidden">
             {/* 标题栏 */}
             <div className="flex items-center justify-between px-6 py-4 border-b border-border">
               <div className="flex items-center gap-3">
@@ -482,7 +566,7 @@ export function WebhookConfig() {
                     </div>
                   )}
 
-                  {/* 浮亏加仓梯度 */}
+              {/* 浮亏加仓梯度 */}
                   {(config.bettingMode || 'flat') === 'loss_ladder' && (
                     <div className="space-y-1">
                       <p className="text-xs text-muted-foreground">连续亏损加仓 (亏了才进阶，赢一次回到基础)</p>
@@ -511,6 +595,69 @@ export function WebhookConfig() {
                     </div>
                   )}
                 </div>
+
+                {/* 结果通知设置 */}
+                <div className="bg-muted rounded-lg p-3 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm font-medium">结果通知</p>
+                      <p className="text-xs text-muted-foreground">交易结算后推送结果</p>
+                    </div>
+                    <button
+                      onClick={() => {
+                        const newValue = !config.resultNotificationEnabled;
+                        setConfig(prev => ({ ...prev, resultNotificationEnabled: newValue }));
+                        saveSettings({ resultNotificationEnabled: newValue });
+                      }}
+                      className={`relative w-10 h-5 rounded-full transition-colors ${
+                        config.resultNotificationEnabled !== false ? 'bg-accent' : 'bg-border'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 w-4 h-4 bg-white rounded-full transition-transform ${
+                          config.resultNotificationEnabled !== false ? 'left-5' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* 结果通知模板 */}
+                  {config.resultNotificationEnabled !== false && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs text-muted-foreground">通知模板 (JSON)</p>
+                        <button
+                          onClick={() => {
+                            setConfig(prev => ({ ...prev, resultTemplate: DEFAULT_RESULT_TEMPLATE }));
+                            saveSettings({ resultTemplate: DEFAULT_RESULT_TEMPLATE });
+                          }}
+                          className="text-xs text-accent hover:underline"
+                        >
+                          重置默认
+                        </button>
+                      </div>
+                      <textarea
+                        value={config.resultTemplate || DEFAULT_RESULT_TEMPLATE}
+                        onChange={(e) => setConfig(prev => ({ ...prev, resultTemplate: e.target.value }))}
+                        onBlur={(e) => {
+                          // 验证 JSON 格式
+                          try {
+                            JSON.parse(e.target.value);
+                            saveSettings({ resultTemplate: e.target.value });
+                          } catch {
+                            alert('JSON 格式错误，请检查模板');
+                          }
+                        }}
+                        rows={8}
+                        className="w-full bg-background border border-border rounded-lg px-3 py-2 text-xs font-mono placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-accent resize-none"
+                        placeholder={DEFAULT_RESULT_TEMPLATE}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        可用变量: {'{{result}}'} {'{{entryTime}}'} {'{{entryPrice}}'} {'{{exitPrice}}'} {'{{pnl}}'} {'{{strategy}}'} {'{{aiSummary}}'} {'{{todayStats}}'}
+                      </p>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* URL 列表 */}
@@ -535,56 +682,132 @@ export function WebhookConfig() {
                   )}
                 </div>
 
-                {config.urls.length === 0 ? (
+              {(config.urlConfigs?.length || 0) === 0 ? (
                   <div className="text-center py-8 text-muted-foreground">
                     <Webhook className="h-8 w-8 mx-auto mb-2 opacity-50" />
                     <p className="text-sm">暂无推送地址</p>
                     <p className="text-xs">添加 Webhook URL 以接收交易信号</p>
                   </div>
                 ) : (
-                  <div className="space-y-2">
-                    {config.urls.map((url, index) => (
+                  <div className="space-y-3">
+                    {config.urlConfigs.map((urlConfig, index) => (
                       <div
                         key={index}
-                        className="flex items-center gap-2 bg-muted rounded-lg p-3"
+                        className="bg-muted rounded-lg p-3 space-y-2"
                       >
-                        <span className="flex-1 text-sm font-mono truncate" title={url}>
-                          {url}
-                        </span>
-                        
-                        {/* 测试结果显示 */}
-                        {testResult && testResult.url === url && (
-                          testResult.success ? (
-                            <Check className="h-4 w-4 text-bull flex-shrink-0" />
-                          ) : (
-                            <AlertCircle className="h-4 w-4 text-bear flex-shrink-0" />
-                          )
-                        )}
-                        
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleTest(url)}
-                          disabled={testingUrl !== null}
-                          className="w-8 h-8 p-0 flex-shrink-0"
-                          title="测试此 URL"
-                        >
-                          {testingUrl === url ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Send className="h-3.5 w-3.5" />
+                        {/* URL 地址行 */}
+                        <div className="flex items-center gap-2">
+                          <span className="flex-1 text-sm font-mono truncate" title={urlConfig.url}>
+                            {urlConfig.url}
+                          </span>
+                          
+                          {/* 测试结果显示 */}
+                          {testResult && testResult.url === urlConfig.url && (
+                            testResult.success ? (
+                              <Check className="h-4 w-4 text-bull flex-shrink-0" />
+                            ) : (
+                              <AlertCircle className="h-4 w-4 text-bear flex-shrink-0" />
+                            )
                           )}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleRemoveUrl(url)}
-                          disabled={loading}
-                          className="w-8 h-8 p-0 flex-shrink-0 text-bear hover:text-bear hover:bg-bear/10"
-                          title="删除"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                          
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleTest(urlConfig.url)}
+                            disabled={testingUrl !== null}
+                            className="w-8 h-8 p-0 flex-shrink-0"
+                            title="测试此 URL"
+                          >
+                            {testingUrl === urlConfig.url ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Send className="h-3.5 w-3.5" />
+                            )}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleRemoveUrl(urlConfig.url)}
+                            disabled={loading}
+                            className="w-8 h-8 p-0 flex-shrink-0 text-bear hover:text-bear hover:bg-bear/10"
+                            title="删除"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                        
+                        {/* 独立开关: 推送信号 / 推送结果 */}
+                        <div className="flex items-center gap-4 pt-1 border-t border-border/50">
+                          {/* 推送信号开关 */}
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-muted-foreground">推送信号</span>
+                            <button
+                              onClick={() => handleUrlConfigChange(urlConfig.url, 'signalEnabled', !urlConfig.signalEnabled)}
+                              className={`relative w-9 h-5 rounded-full transition-colors ${
+                                urlConfig.signalEnabled ? 'bg-accent' : 'bg-border'
+                              }`}
+                            >
+                              <span
+                                className={`absolute top-0.5 w-4 h-4 bg-white rounded-full transition-transform ${
+                                  urlConfig.signalEnabled ? 'left-4' : 'left-0.5'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                          
+                          {/* 时长过滤按钮 (只在信号启用时显示) */}
+                          {urlConfig.signalEnabled && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => handleUrlConfigChange(urlConfig.url, 'duration5mEnabled', urlConfig.duration5mEnabled === false)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                                  urlConfig.duration5mEnabled !== false
+                                    ? 'bg-accent text-accent-foreground'
+                                    : 'bg-border text-muted-foreground'
+                                }`}
+                              >
+                                5m
+                              </button>
+                              <button
+                                onClick={() => handleUrlConfigChange(urlConfig.url, 'duration10mEnabled', urlConfig.duration10mEnabled === false)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                                  urlConfig.duration10mEnabled !== false
+                                    ? 'bg-accent text-accent-foreground'
+                                    : 'bg-border text-muted-foreground'
+                                }`}
+                              >
+                                10m
+                              </button>
+                              <button
+                                onClick={() => handleUrlConfigChange(urlConfig.url, 'duration30mEnabled', urlConfig.duration30mEnabled === false)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                                  urlConfig.duration30mEnabled !== false
+                                    ? 'bg-accent text-accent-foreground'
+                                    : 'bg-border text-muted-foreground'
+                                }`}
+                              >
+                                30m
+                              </button>
+                            </div>
+                          )}
+                          
+                          {/* 推送结果开关 */}
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-muted-foreground">推送结果</span>
+                            <button
+                              onClick={() => handleUrlConfigChange(urlConfig.url, 'resultEnabled', !urlConfig.resultEnabled)}
+                              className={`relative w-9 h-5 rounded-full transition-colors ${
+                                urlConfig.resultEnabled ? 'bg-accent' : 'bg-border'
+                              }`}
+                            >
+                              <span
+                                className={`absolute top-0.5 w-4 h-4 bg-white rounded-full transition-transform ${
+                                  urlConfig.resultEnabled ? 'left-4' : 'left-0.5'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -631,15 +854,15 @@ export function WebhookConfig() {
             {/* 底部按钮栏 */}
             <div className="flex items-center justify-between px-6 py-4 border-t border-border bg-muted/30">
               <p className="text-xs text-muted-foreground">
-                {config.urls.length > 0 
-                  ? `已配置 ${config.urls.length} 个地址` 
+                {(config.urlConfigs?.length || 0) > 0 
+                  ? `已配置 ${config.urlConfigs.length} 个地址` 
                   : '添加 URL 后自动保存'}
               </p>
               <div className="flex gap-2">
                 <Button
                   variant="secondary"
                   onClick={() => handleTest()}
-                  disabled={testingUrl !== null || config.urls.length === 0}
+                  disabled={testingUrl !== null || (config.urlConfigs?.length || 0) === 0}
                 >
                   {testingUrl === 'all' ? (
                     <Loader2 className="h-4 w-4 mr-2 animate-spin" />
@@ -655,7 +878,8 @@ export function WebhookConfig() {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

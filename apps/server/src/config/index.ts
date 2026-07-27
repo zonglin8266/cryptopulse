@@ -5,6 +5,7 @@ dotenv.config();
 /**
  * 支持的时间帧配置
  * 二元期权主要时间周期: 1m, 5m, 10m, 15m, 30m
+ * 行情查看周期: 1h, 4h (仅用于图表展示，不用于信号生成)
  */
 export const TIMEFRAMES = {
   M1: '1m',
@@ -12,18 +13,41 @@ export const TIMEFRAMES = {
   M10: '10m',
   M15: '15m',
   M30: '30m',
+  H1: '1h',
+  H4: '4h',
 } as const;
 
-export type Timeframe = '1m' | '5m' | '10m' | '15m' | '30m';
+export type Timeframe = '1m' | '3m' | '5m' | '10m' | '15m' | '30m' | '1h' | '4h';
 
-// Binance 原生支持的周期
-export const BINANCE_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m'];
+// OKX 原生支持的周期 (candle1m, candle5m, candle15m, candle30m, candle1H, candle4H)
+export const OKX_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h'];
 
-// 所有支持的周期 (包含聚合生成的 10m)
-export const SUPPORTED_TIMEFRAMES: Timeframe[] = ['1m', '5m', '10m', '15m', '30m'];
+// 信号生成支持的周期
+export const SIGNAL_TIMEFRAMES: Timeframe[] = ['1m', '3m', '5m', '10m', '15m', '30m'];
 
-// 支持的币种
+// 所有支持的周期 (包含聚合生成的 3m/10m 和行情周期 1h, 4h)
+export const SUPPORTED_TIMEFRAMES: Timeframe[] = ['1m', '3m', '5m', '10m', '15m', '30m', '1h', '4h'];
+
+// 历史接口每次懒加载的页大小（上限），防止一次性读取过多 1m 数据
+export const HISTORY_PAGE_SIZE: Record<Timeframe, number> = {
+  '1m': 1000,
+  '3m': 1000,
+  '5m': 1000,
+  '10m': 500,
+  '15m': 400,
+  '30m': 300,
+  '1h': 200,
+  '4h': 100,
+};
+
+// 支持的币种 (内部使用，对应 OKX instId: BTC-USDT-SWAP)
 export const SUPPORTED_SYMBOLS: string[] = ['BTCUSDT', 'ETHUSDT'];
+
+// OKX instId 映射
+export const OKX_INST_ID_MAP: Record<string, string> = {
+  'BTCUSDT': 'BTC-USDT-SWAP',
+  'ETHUSDT': 'ETH-USDT-SWAP',
+};
 
 // 10m 通过聚合 1m K线生成
 
@@ -32,10 +56,13 @@ export const SUPPORTED_SYMBOLS: string[] = ['BTCUSDT', 'ETHUSDT'];
  */
 export const TIMEFRAME_MS: Record<Timeframe, number> = {
   '1m': 1 * 60 * 1000,
+  '3m': 3 * 60 * 1000,
   '5m': 5 * 60 * 1000,
   '10m': 10 * 60 * 1000,
   '15m': 15 * 60 * 1000,
   '30m': 30 * 60 * 1000,
+  '1h': 60 * 60 * 1000,
+  '4h': 4 * 60 * 60 * 1000,
 };
 
 export const config = {
@@ -51,13 +78,11 @@ export const config = {
     keyPrefix: 'CP:', // CryptoPulse 前缀
   },
 
-  // 币安配置
-  binance: {
-    restBaseUrl: 'https://fapi.binance.com',
-    wsBaseUrl: 'wss://fstream.binance.com',
+  // OKX 配置
+  okx: {
+    restBaseUrl: 'https://www.okx.com',
+    wsBaseUrl: 'wss://ws.okx.com:8443/ws/v5/public',
     historyLimit: 1000,
-    // 代理配置 (如果需要)
-    proxy: process.env.HTTP_PROXY || process.env.HTTPS_PROXY || undefined,
   },
 
 
@@ -124,6 +149,10 @@ export const STRATEGY_PARAMS: Record<Timeframe, { oversold: number; overbought: 
     oversold: config.strategy['1m'].rsi.oversold,
     overbought: config.strategy['1m'].rsi.overbought,
   },
+  '3m': {
+    oversold: 30,
+    overbought: 70,
+  },
   '5m': {
     oversold: config.strategy['5m'].rsi.oversold,
     overbought: config.strategy['5m'].rsi.overbought,
@@ -139,5 +168,13 @@ export const STRATEGY_PARAMS: Record<Timeframe, { oversold: number; overbought: 
   '30m': {
     oversold: config.strategy['30m'].rsi.oversold,
     overbought: config.strategy['30m'].rsi.overbought,
+  },
+  '1h': {
+    oversold: 35,
+    overbought: 65,
+  },
+  '4h': {
+    oversold: 35,
+    overbought: 65,
   },
 };

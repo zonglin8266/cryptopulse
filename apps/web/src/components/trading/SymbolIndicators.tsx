@@ -143,12 +143,11 @@ export function SymbolIndicators({ symbol, className }: SymbolIndicatorsProps) {
     ? (volRatio > 1.5 ? 'high' : volRatio < 0.6 ? 'low' : 'normal')
     : 'normal';
 
-  // 行情状态配色
+  // v4.0 行情状态配色 - 简化为3种
   const regimeConfig: Record<string, { label: string; color: string; bg: string }> = {
-    BULLISH: { label: '牛市', color: 'text-bull', bg: 'bg-bull/10' },
-    BEARISH: { label: '熊市', color: 'text-bear', bg: 'bg-bear/10' },
-    SIDEWAYS: { label: '震荡', color: 'text-muted-foreground', bg: 'bg-muted/30' },
-    VOLATILE: { label: '剧烈波动', color: 'text-orange-400', bg: 'bg-orange-500/10' },
+    BULLISH: { label: '看涨', color: 'text-bull', bg: 'bg-bull/10' },
+    BEARISH: { label: '看跌', color: 'text-bear', bg: 'bg-bear/10' },
+    SIDEWAYS: { label: '震荡', color: 'text-neutral', bg: 'bg-neutral/10' },
   };
 
   const currentRegime = regimeConfig[regime] || regimeConfig.SIDEWAYS;

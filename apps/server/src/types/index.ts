@@ -27,6 +27,9 @@ export interface Candle {
   low: number;
   close: number;
   volume: number;
+  // v3 流数据 (可选; 历史=Binance Vision, 实时=OKX trades 分钟聚合)
+  takerBuy?: number;    // 主动买量
+  tradeCount?: number;  // 成交笔数
 }
 
 // CVD 数据
@@ -52,6 +55,24 @@ export interface BollingerResult {
 export type SignalType = 'STRONG_CALL' | 'CALL' | 'NEUTRAL' | 'PUT' | 'STRONG_PUT';
 
 // 交易信号
+export interface SignalFactorSnapshot {
+  sourceTimeframe: '1m';
+  candleTime: number;
+  rsi: number | null;
+}
+
+export interface SignalDecisionContext {
+  timeframe: string;
+  rsi: number | null;
+  closedBarProvenance?: {
+    sourceTimeframe: '1m';
+    usedClosedBarTime: number;
+    usedClosedBarIndex: number;
+    closedBarsAvailable: number;
+    ignoredFormingBarTime: number | null;
+  };
+}
+
 export interface Signal {
   type: SignalType;
   price: number;
@@ -64,18 +85,20 @@ export interface Signal {
   session?: string;      // 交易时段: asia/europe/us/late
   strategyId?: string;   // 策略ID
   strategyName?: string; // 策略名称
-  regime?: string;       // 市场状态: BULLISH/BEARISH/SIDEWAYS/VOLATILE
+  regime?: string;       // 市场状态: BULLISH/BEARISH/SIDEWAYS (v4.0 简化为3种)
+  factorSnapshot?: SignalFactorSnapshot;
+  decisionContext?: SignalDecisionContext;
 }
 
 // ============================================================
-// 币安 API 数据类型
+// 交易所 API 数据类型 (内部统一格式)
 // ============================================================
 
-// 币安 aggTrade 数据
+// 内部统一的 Trade 数据格式 (从 OKX/Binance 转换而来)
 export interface AggTrade {
   e: 'aggTrade';
   E: number;          // 事件时间
-  s: string;          // 交易对
+  s: string;          // 交易对 (BTCUSDT 格式)
   a: number;          // 归集成交ID
   p: string;          // 价格
   q: string;          // 数量
@@ -85,7 +108,7 @@ export interface AggTrade {
   m: boolean;         // 是否买方是Maker (true=主动卖, false=主动买)
 }
 
-// 币安 kline 数据
+// 内部统一的 Kline 数据格式 (从 OKX/Binance 转换而来)
 export interface KlineEvent {
   e: 'kline';
   E: number;
@@ -102,6 +125,43 @@ export interface KlineEvent {
     v: string;   // 成交量
     x: boolean;  // K线是否完结
   };
+}
+
+// ============================================================
+// OKX 原始数据类型 (用于 WebSocket 接收)
+// ============================================================
+
+// OKX Trades 原始数据
+export interface OKXTrade {
+  instId: string;     // 产品ID, 如 BTC-USDT-SWAP
+  tradeId: string;    // 成交ID
+  px: string;         // 成交价格
+  sz: string;         // 成交数量
+  side: 'buy' | 'sell'; // 方向
+  ts: string;         // 成交时间 (毫秒字符串)
+}
+
+// OKX Candle 原始数据 (WebSocket 推送的数组格式)
+// [时间戳, 开, 高, 低, 收, vol(cont), vol(ccy), vol(ccy报价), confirm]
+export type OKXCandle = [
+  string, // ts - 开盘时间
+  string, // o - 开盘价
+  string, // h - 最高价
+  string, // l - 最低价
+  string, // c - 收盘价
+  string, // vol - 成交量(张)
+  string, // volCcy - 成交量(币)
+  string, // volCcyQuote - 成交量(计价币)
+  string  // confirm - 0=未完结, 1=已完结
+];
+
+// OKX WebSocket 消息结构
+export interface OKXWSMessage {
+  arg: {
+    channel: string;
+    instId: string;
+  };
+  data: OKXTrade[] | OKXCandle[];
 }
 
 // ============================================================
@@ -231,7 +291,8 @@ export interface ClientToServerEvents {
 }
 
 export interface InitData {
-  symbol: string;
+  symbol?: string;              // 旧版单币种
+  symbols?: string[];           // 多币种支持
   timeframe?: string;           // 旧版单周期
   timeframes?: Timeframe[];     // 新版多周期
   mode?: string;
@@ -243,6 +304,8 @@ export interface InitData {
       cvd: CVDBar[];
     };
   };
+  // 多币种数据: { BTCUSDT: { '1m': {...}, '5m': {...} }, ... }
+  allSymbolsData?: Record<string, Record<string, { klines: any[]; cvd: any[] }>>;
   signals: Signal[];
 }
 
@@ -265,10 +328,11 @@ export interface TickData {
 export interface HealthResponse {
   status: 'ok' | 'error';
   uptime: number;
-  symbol: string;
+  symbols: string[];  // 支持多币种
   timeframes: Timeframe[];
   mode: string;
-  buffers: Record<Timeframe, { price: number; cvd: number }>;
+  symbolsStatus?: Record<string, any>;  // 每个币种的状态
+  buffers?: Record<Timeframe, { price: number; cvd: number }>;
   connection: {
     websocket: boolean;
     redis?: boolean;
@@ -335,6 +399,8 @@ export interface TrackedSignal {
   result?: 'WIN' | 'LOSS';       // 结果
   aiApproved?: boolean;          // AI 是否批准
   aiConfidence?: number;         // AI 置信度
+  factorSnapshot?: SignalFactorSnapshot;
+  decisionContext?: SignalDecisionContext;
 }
 
 /**
@@ -413,7 +479,7 @@ export interface EnhancedWebSocketPayload {
 // ============================================================
 
 /** 交易到期时长 */
-export type TradeDuration = '10m' | '30m';
+export type TradeDuration = '3m' | '5m' | '10m' | '15m' | '30m';
 
 /** 交易方向 */
 export type TradeDirection = 'CALL' | 'PUT';

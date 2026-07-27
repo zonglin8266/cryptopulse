@@ -78,7 +78,7 @@ interface MarketState {
   addSignal: (signal: Signal) => void;
   setSignalHistory: (signals: Signal[]) => void;
   updateSignalResult: (signalTime: number, result: Signal['result'], exitPrice: number, pnl: number) => void;
-  updateSignalReview: (signalTime: number, aiReview: string) => void;
+  updateSignalReview: (signalTime: number, aiReview: Signal['aiReview']) => void;
 
   // AI 分析
   aiAnalysis: AIAnalysis | null;
@@ -250,7 +250,7 @@ export const useMarketStore = create<MarketState>()(
             result: 'pending' as const,
             // 根据 AI 决策设置 executed 字段
             executed: signal.aiApproved === true,
-          }, ...state.signalHistory].slice(0, 100),
+          }, ...state.signalHistory],
           currentSignal: signal,
         })),
       // 批量设置信号历史（用于从后端加载回测数据）

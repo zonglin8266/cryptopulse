@@ -1,8 +1,13 @@
-FROM node:20-alpine
+FROM node:20-slim
 
 WORKDIR /app
 
-# 安装 pnpm (如果项目使用 pnpm) 或使用 npm
+# 安装 duckdb 编译依赖
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 make g++ && \
+    rm -rf /var/lib/apt/lists/*
+
+# 安装 pnpm
 RUN corepack enable && corepack prepare pnpm@latest --activate
 
 # 复制 package 文件

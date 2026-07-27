@@ -58,21 +58,17 @@ export type RiskProfile = 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE';
 export const ALL_RISK_PROFILES: RiskProfile[] = ['CONSERVATIVE', 'BALANCED', 'AGGRESSIVE'];
 
 // ============================================================
-// 市场状态配置 (Market Regimes)
+// 市场状态配置 (Market Regimes) - v4.0 简化为3种
 // ============================================================
 
 /**
- * 市场状态
- * - BULLISH: 单边上涨 - 只做多
- * - BEARISH: 单边下跌 - 只做空
- * - SIDEWAYS: 震荡市 - 高抛低吸
- * - VOLATILE: 熔断/极端风险 - 禁止开单
+ * 市场状态 - 简化版
+ * 只保留三种基础行情: BULLISH (上涨), BEARISH (下跌), SIDEWAYS (震荡)
  */
 export const MARKET_REGIMES = {
-  BULLISH: 'BULLISH',   // 单边上涨
-  BEARISH: 'BEARISH',   // 单边下跌
-  SIDEWAYS: 'SIDEWAYS', // 震荡
-  VOLATILE: 'VOLATILE', // 熔断/极端风险
+  BULLISH: 'BULLISH',   // 上涨行情
+  BEARISH: 'BEARISH',   // 下跌行情
+  SIDEWAYS: 'SIDEWAYS', // 震荡行情
 } as const;
 
 export type MarketRegime = typeof MARKET_REGIMES[keyof typeof MARKET_REGIMES];
@@ -136,7 +132,7 @@ export const CIRCUIT_BREAKER = {
  */
 export const MACRO_ANALYSIS = {
   /** 分析间隔 (毫秒) */
-  INTERVAL_MS: 15 * 60 * 1000,  // 每 15 分钟
+  INTERVAL_MS: 60 * 1000,      // 每 1 分钟
   
   /** 1H K线数量 (24根 = 1天) */
   KLINES_1H_COUNT: 24,

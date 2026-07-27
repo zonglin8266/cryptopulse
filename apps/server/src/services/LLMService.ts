@@ -343,6 +343,66 @@ Should this signal be approved for trading?`;
   }
 
   // ============================================================
+  // Grid Analysis
+  // ============================================================
+
+  /**
+   * 分析网格回测结果 (Factor Lab)
+   */
+  async analyzeGridResults(
+    topResults: any[], 
+    context: { symbol: string; strategy: string; bestWinRate: number }
+  ): Promise<{ recommendation: string; reasoning: string }> {
+    if (!this.isEnabled || !this.client) {
+      return { recommendation: 'N/A', reasoning: 'AI disabled' };
+    }
+
+    const systemPrompt = `You are an expert Quant Researcher specializing in parameter optimization.
+Your goal is to analyze backtest results and recommend the most ROBUST parameter set (not necessarily the one with the highest win rate, but the one with stable neighbors).
+Avoid overfitting.
+
+OUTPUT JSON FORMAT:
+{
+  "recommendation": "Brief actionable advice (e.g., Use Period 14, Threshold 75)",
+  "reasoning": "Detailed explanation why this cluster is better than others"
+}`;
+
+    const userPrompt = `Here are the Top 20 parameter combinations from a Grid Search for ${context.strategy} on ${context.symbol}:
+
+${JSON.stringify(topResults, null, 2)}
+
+The absolute highest win rate is ${context.bestWinRate}%.
+
+Analyze the data for "Parameter Plateaus" (clusters of good performance).
+Which parameters should I deploy for live trading?`;
+
+    try {
+      const response = await this.client.chat.completions.create({
+        model: this.MODEL,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.2, // Low temp for analytical precision
+        max_tokens: 300,
+        response_format: { type: 'json_object' },
+      });
+
+      const content = response.choices[0]?.message?.content;
+      if (!content) return { recommendation: 'Error', reasoning: 'Empty response' };
+
+      const parsed = JSON.parse(content);
+      return {
+        recommendation: parsed.recommendation,
+        reasoning: parsed.reasoning,
+      };
+    } catch (error) {
+      log.error('LLM Grid Analysis failed', { error });
+      return { recommendation: 'Error', reasoning: 'Analysis failed' };
+    }
+  }
+
+  // ============================================================
   // 统计信息
   // ============================================================
 

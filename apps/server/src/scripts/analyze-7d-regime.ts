@@ -1,12 +1,6 @@
 import * as ccxt from 'ccxt';
 import { EMA, BollingerBands, ATR } from 'technicalindicators';
-
-const REGIME_CONFIG = {
-  lookbackDaysForQuantile: 14,
-  highVolPct: 0.75,
-  trendUpPct: 0.55,
-  trendDownPct: 0.45,
-};
+import { REGIME_CONFIG } from '../config/regime.js';
 
 function quantile(arr: number[], p: number): number {
   const sorted = [...arr].filter(n => Number.isFinite(n)).sort((a, b) => a - b);

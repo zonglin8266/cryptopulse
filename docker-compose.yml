@@ -19,13 +19,18 @@ services:
     volumes:
       - ./apps/server/src:/app/src
       - ./apps/server/data:/app/data
+      - ./apps/regime-service/data:/app/regime-data:ro  # HMM行情数据库(只读)
+      - ~/Downloads/tardis_flow_1m_btcusdt_ba.parquet:/app/tardis/btcusdt.parquet:ro  # Tardis Flow 数据
     environment:
       - NODE_ENV=development
       - REDIS_URL=redis://redis:6379
+      - HMM_SERVICE_URL=http://regime-service:3010
+      - NODE_TLS_REJECT_UNAUTHORIZED=0
     env_file:
       - ./apps/server/.env
     depends_on:
       - redis
+      - regime-service
     restart: unless-stopped
 
   web:
@@ -40,8 +45,28 @@ services:
     environment:
       - NEXT_PUBLIC_WS_URL=http://localhost:3005
       - NEXT_PUBLIC_API_URL=http://localhost:3005
+      - NEXT_PUBLIC_REGIME_API_URL=http://localhost:3010
     depends_on:
       - server
+    restart: unless-stopped
+
+  regime-service:
+    build:
+      context: ./apps/regime-service
+      dockerfile: Dockerfile
+    container_name: cryptopulse-regime
+    ports:
+      - "3010:3010"
+    volumes:
+      - ./apps/regime-service/main.py:/app/main.py
+      - ./apps/regime-service/src:/app/src
+      - ./apps/regime-service/models:/app/models
+      - ./apps/regime-service/logs:/app/logs
+      - ./apps/regime-service/data:/app/data  # HMM行情缓存数据库
+      - ./apps/server/data/klines:/app/klines:ro  # K 线数据库 (只读)
+    environment:
+      - PYTHONUNBUFFERED=1
+      - KLINES_DB_PATH=/app/klines/klines.db
     restart: unless-stopped
 
 volumes:

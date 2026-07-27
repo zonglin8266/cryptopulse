@@ -2,13 +2,13 @@
  * KlineStorageService - K线数据文件持久化服务
  * 
  * 功能:
- * 1. 将 K 线数据持久化到 JSON 文件
- * 2. 启动时从文件加载历史数据
- * 3. 支持增量更新（只追加新数据）
- * 4. 默认保存三个月数据
+ * 1. 只持久化 1m K线数据到 JSON 文件
+ * 2. 启动时从文件加载 1m 历史数据
+ * 3. 其他周期 (5m/10m/15m/30m) 从 1m 实时聚合
+ * 4. 默认保存半年 1m 数据
  * 
  * 数据目录: apps/server/data/klines/
- * 文件格式: {symbol}_{timeframe}.json
+ * 文件格式: {symbol}_1m.json
  */
 
 import fs from 'fs/promises';
@@ -20,15 +20,9 @@ import type { Timeframe } from '../config/index.js';
 // 数据存储目录
 const DATA_DIR = path.join(process.cwd(), 'data', 'klines');
 
-// 三个月数据量配置 (按时间周期)
-// 90天 * 24小时 * 60分钟 = 129600 分钟
-const THREE_MONTHS_BARS: Record<Timeframe, number> = {
-  '1m': 129600,   // 90 * 24 * 60 = 129,600
-  '5m': 25920,    // 90 * 24 * 12 = 25,920
-  '10m': 12960,   // 90 * 24 * 6 = 12,960
-  '15m': 8640,    // 90 * 24 * 4 = 8,640
-  '30m': 4320,    // 90 * 24 * 2 = 4,320
-};
+// 半年 1m K线数据量
+// 180天 * 24小时 * 60分钟 = 259200 分钟
+const SIX_MONTHS_1M_BARS = 259200;
 
 // Binance API 单次最大请求条数
 const BINANCE_MAX_LIMIT = 1500;
@@ -86,15 +80,20 @@ export class KlineStorageService {
   }
 
   /**
-   * 保存 K 线数据到文件
+   * 保存 1m K 线数据到文件
+   * 注意: 只存储 1m，其他周期从 1m 聚合
    */
   async saveKlines(symbol: string, timeframe: Timeframe, klines: Candle[]): Promise<void> {
+    // 只持久化 1m K线
+    if (timeframe !== '1m') {
+      return;
+    }
+    
     const filePath = this.getFilePath(symbol, timeframe);
-    const maxBars = THREE_MONTHS_BARS[timeframe];
 
-    try {
-      // 只保留最近三个月的数据
-      const trimmedKlines = klines.slice(-maxBars);
+  try {
+      // 只保留最近半年的数据
+      const trimmedKlines = klines.slice(-SIX_MONTHS_1M_BARS);
       
       await fs.writeFile(filePath, JSON.stringify(trimmedKlines), 'utf-8');
       log.info(`💾 Saved ${trimmedKlines.length} klines to file: ${symbol} ${timeframe}`);
@@ -104,10 +103,11 @@ export class KlineStorageService {
   }
 
   /**
-   * 追加新的 K 线数据（增量更新）
+   * 追加新的 1m K 线数据（增量更新）
    */
   async appendKlines(symbol: string, timeframe: Timeframe, newKlines: Candle[]): Promise<void> {
-    if (newKlines.length === 0) return;
+    // 只持久化 1m
+    if (timeframe !== '1m' || newKlines.length === 0) return;
 
     const existingKlines = await this.loadKlines(symbol, timeframe) || [];
     const lastTime = existingKlines.length > 0 
@@ -128,22 +128,26 @@ export class KlineStorageService {
   }
 
   /**
-   * 获取需要加载的历史数据条数
+   * 获取需要加载的 1m 历史数据条数
    * 返回缺少的条数和起始时间
    */
   getMissingBarsInfo(
     existingKlines: Candle[] | null,
     timeframe: Timeframe
   ): { missingBars: number; startTime: number | undefined } {
-    const targetBars = THREE_MONTHS_BARS[timeframe];
+    // 只为 1m 计算缺少数据
+    if (timeframe !== '1m') {
+      return { missingBars: 0, startTime: undefined };
+    }
+    
     const existingCount = existingKlines?.length || 0;
     
-    if (existingCount >= targetBars) {
+    if (existingCount >= SIX_MONTHS_1M_BARS) {
       return { missingBars: 0, startTime: undefined };
     }
 
     // 计算缺少的条数
-    const missingBars = targetBars - existingCount;
+    const missingBars = SIX_MONTHS_1M_BARS - existingCount;
     
     // 计算起始时间（从最早数据往前推）
     let startTime: number | undefined;
@@ -163,6 +167,7 @@ export class KlineStorageService {
   private getTimeframeMs(timeframe: Timeframe): number {
     const map: Record<Timeframe, number> = {
       '1m': 60 * 1000,
+      '3m': 3 * 60 * 1000,
       '5m': 5 * 60 * 1000,
       '10m': 10 * 60 * 1000,
       '15m': 15 * 60 * 1000,
@@ -172,10 +177,11 @@ export class KlineStorageService {
   }
 
   /**
-   * 获取三个月数据量配置
+   * 获取半年 1m 数据量配置
    */
   getTargetBars(timeframe: Timeframe): number {
-    return THREE_MONTHS_BARS[timeframe];
+    // 只为 1m 返回目标条数
+    return timeframe === '1m' ? SIX_MONTHS_1M_BARS : 0;
   }
 
   /**
